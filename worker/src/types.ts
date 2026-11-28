@@ -23,8 +23,10 @@ export interface TestCase {
   preconditions: string | null;
 }
 
+export const ACTION_TYPES = ['NAVIGATE', 'CLICK', 'FILL', 'SELECT', 'CHECK', 'UNCHECK', 'SUBMIT', 'ASSERT_TEXT', 'ASSERT_VISIBLE', 'ASSERT_URL', 'SCREENSHOT', 'API_REQUEST', 'CUSTOM'] as const;
+
 export interface TestAction {
-  type: 'NAVIGATE' | 'CLICK' | 'FILL' | 'SELECT' | 'CHECK' | 'UNCHECK' | 'SUBMIT' | 'ASSERT_TEXT' | 'ASSERT_VISIBLE' | 'ASSERT_URL' | 'SCREENSHOT' | 'API_REQUEST' | 'CUSTOM';
+  type: typeof ACTION_TYPES[number];
   target?: string;
   value?: string;
   description?: string;
@@ -32,7 +34,7 @@ export interface TestAction {
 
 export interface ExpectedOutcome {
   description: string;
-  source: string; // USER_SPECIFIED or AI_INFERRED
+  source?: string;
 }
 
 export interface StepResult {

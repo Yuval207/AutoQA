@@ -4,12 +4,12 @@ import com.autoqa.auth.entity.User;
 import com.autoqa.common.exception.BadRequestException;
 import com.autoqa.common.exception.ForbiddenException;
 import com.autoqa.common.exception.ResourceNotFoundException;
-import com.autoqa.feature.repository.FeatureRepository;
 import com.autoqa.feature.repository.FeatureSpecificationRepository;
 import com.autoqa.feature.service.FeatureParserService;
 import com.autoqa.project.dto.*;
 import com.autoqa.project.entity.*;
 import com.autoqa.project.repository.*;
+import com.autoqa.repository.service.GitHubRepositoryFetcher;
 import com.autoqa.repository.service.RepositoryAnalyzer;
 import com.autoqa.testplan.repository.TestScenarioRepository;
 import jakarta.persistence.EntityManager;
@@ -21,11 +21,13 @@ import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 import org.springframework.transaction.support.TransactionSynchronization;
 import org.springframework.transaction.support.TransactionSynchronizationManager;
+import org.springframework.transaction.support.TransactionTemplate;
 import org.springframework.web.multipart.MultipartFile;
 
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
+import java.io.UncheckedIOException;
 import java.nio.file.*;
 import java.util.*;
 import java.util.stream.Collectors;
@@ -52,8 +54,9 @@ public class ProjectService {
     private final RepositoryAnalyzer repositoryAnalyzer;
     private final FeatureParserService featureParserService;
     private final TestScenarioRepository scenarioRepository;
-    private final FeatureRepository featureRepository;
     private final FeatureSpecificationRepository specRepository;
+    private final GitHubRepositoryFetcher gitHubFetcher;
+    private final TransactionTemplate transactionTemplate;
 
     @PersistenceContext
     private EntityManager entityManager;
@@ -64,22 +67,27 @@ public class ProjectService {
     @Value("${autoqa.storage.workspaces-path}")
     private String workspacesPath;
 
+    @Value("${autoqa.limits.max-upload-size-mb:1024}")
+    private long maxUploadSizeMb;
+
     public ProjectService(ProjectRepository projectRepository,
                           RepositorySourceRepository repoSourceRepository,
                           EnvironmentConfigRepository envConfigRepository,
                           RepositoryAnalyzer repositoryAnalyzer,
                           FeatureParserService featureParserService,
                           TestScenarioRepository scenarioRepository,
-                          FeatureRepository featureRepository,
-                          FeatureSpecificationRepository specRepository) {
+                          FeatureSpecificationRepository specRepository,
+                          GitHubRepositoryFetcher gitHubFetcher,
+                          TransactionTemplate transactionTemplate) {
         this.projectRepository = projectRepository;
         this.repoSourceRepository = repoSourceRepository;
         this.envConfigRepository = envConfigRepository;
         this.repositoryAnalyzer = repositoryAnalyzer;
         this.featureParserService = featureParserService;
         this.scenarioRepository = scenarioRepository;
-        this.featureRepository = featureRepository;
         this.specRepository = specRepository;
+        this.gitHubFetcher = gitHubFetcher;
+        this.transactionTemplate = transactionTemplate;
     }
 
     @Transactional
@@ -148,10 +156,46 @@ public class ProjectService {
         }
 
         // Save uploaded file
+        Path uploadPath = newArchivePath(projectId);
+        file.transferTo(uploadPath);
+
+        return ingestArchive(project, userId, uploadPath, "ZIP", filename, file.getSize());
+    }
+
+    public ProjectResponse importFromGitHub(UUID projectId, UUID userId, ImportGitHubRequest request) throws IOException {
+        verifyOwnership(projectId, userId);
+        GitHubRepositoryFetcher.GitHubRepoRef source = GitHubRepositoryFetcher.parse(request.url(), request.branch());
+        Path archivePath = newArchivePath(projectId);
+
+        // Download before opening a transaction so a slow download does not hold a database connection
+        GitHubRepositoryFetcher.DownloadResult download = gitHubFetcher.download(
+                source, request.accessToken(), archivePath, maxUploadSizeMb * 1024 * 1024);
+
+        try {
+            return transactionTemplate.execute(status -> {
+                try {
+                    Project project = getProjectEntity(projectId, userId);
+                    return ingestArchive(project, userId, archivePath, "GITHUB",
+                            source.webUrl(download.ref()), download.sizeBytes());
+                } catch (IOException e) {
+                    throw new UncheckedIOException(e);
+                }
+            });
+        } catch (UncheckedIOException e) {
+            throw e.getCause();
+        }
+    }
+
+    private Path newArchivePath(UUID projectId) throws IOException {
         Path uploadDir = Paths.get(uploadsPath, projectId.toString());
         Files.createDirectories(uploadDir);
-        Path uploadPath = uploadDir.resolve(UUID.randomUUID() + ".zip");
-        file.transferTo(uploadPath);
+        return uploadDir.resolve(UUID.randomUUID() + ".zip");
+    }
+
+    /** Extracts a repository archive into the project workspace, analyzes it and regenerates scenarios. */
+    private ProjectResponse ingestArchive(Project project, UUID userId, Path archivePath, String sourceType,
+                                          String displayName, long sizeBytes) throws IOException {
+        UUID projectId = project.getId();
 
         // Extract safely
         Path extractDir = Paths.get(workspacesPath, projectId.toString());
@@ -160,7 +204,7 @@ public class ProjectService {
         }
         Files.createDirectories(extractDir);
 
-        extractZipSafely(uploadPath, extractDir);
+        extractZipSafely(archivePath, extractDir);
 
         // Find root directory (skip single top-level dir wrapping)
         Path effectiveRoot = findEffectiveRoot(extractDir);
@@ -168,11 +212,11 @@ public class ProjectService {
         // Save repository source
         RepositorySource repoSource = new RepositorySource();
         repoSource.setProject(project);
-        repoSource.setSourceType("ZIP");
-        repoSource.setOriginalFilename(filename);
-        repoSource.setStoragePath(uploadPath.toAbsolutePath().normalize().toString());
+        repoSource.setSourceType(sourceType);
+        repoSource.setOriginalFilename(displayName);
+        repoSource.setStoragePath(archivePath.toAbsolutePath().normalize().toString());
         repoSource.setExtractedPath(effectiveRoot.toAbsolutePath().normalize().toString());
-        repoSource.setFileSizeBytes(file.getSize());
+        repoSource.setFileSizeBytes(sizeBytes);
         repoSource.setStatus("EXTRACTED");
 
         // Analyze repository
@@ -220,25 +264,21 @@ public class ProjectService {
     }
 
     private void processTestScenarios(Project project, UUID userId, Path effectiveRoot, String projectType) {
+        Optional<Path> featuresFile = findFeaturesFile(effectiveRoot);
+        String filename = featuresFile.map(p -> p.getFileName().toString()).orElse("auto-detected-features.md");
+        String content;
         try {
-            // Clean up previous scenarios/features for clean regeneration
-            scenarioRepository.deleteByProjectId(project.getId());
-            featureRepository.deleteByProjectId(project.getId());
-            specRepository.deleteByProjectId(project.getId());
-
-            Optional<Path> featuresFile = findFeaturesFile(effectiveRoot);
-            if (featuresFile.isPresent()) {
-                Path file = featuresFile.get();
-                log.info("Found existing feature specification file: {}", file);
-                String content = Files.readString(file);
-                featureParserService.parseAndStore(project.getId(), userId, content, file.getFileName().toString());
-            } else {
-                log.info("No feature file in repository. Analyzing codebase to auto-generate scenarios for project {}", project.getId());
-                String generatedSpec = repositoryAnalyzer.generateFeatureSpecFromCodebase(effectiveRoot, projectType);
-                featureParserService.parseAndStore(project.getId(), userId, generatedSpec, "auto-detected-features.md");
-            }
-        } catch (Exception e) {
-            log.error("Failed to process test scenarios for project {}", project.getId(), e);
+            content = featuresFile.isPresent() ? Files.readString(featuresFile.get())
+                    : repositoryAnalyzer.generateFeatureSpecFromCodebase(effectiveRoot, projectType);
+        } catch (IOException e) {
+            throw new UncheckedIOException("Could not read the repository feature specification", e);
+        }
+        // Executions reference the scenario used at run time; replacing a plan must not delete that history.
+        specRepository.supersedeRepositoryPlan(project.getId(), filename);
+        if (featuresFile.isEmpty() && content.isBlank()) {
+            log.info("No source-backed smoke checks detected for project {}", project.getId());
+        } else {
+            featureParserService.parseAndStore(project.getId(), userId, content, filename, featuresFile.isEmpty());
         }
     }
 
@@ -266,7 +306,7 @@ public class ProjectService {
             }
         }
 
-        try (var stream = Files.walk(rootPath, 3)) {
+        try (var stream = RepositoryAnalyzer.walkSkipping(rootPath, 3, Set.of("node_modules"))) {
             var featureFile = stream
                     .filter(p -> p.toString().endsWith(".feature") && !p.toString().contains("node_modules"))
                     .findFirst();

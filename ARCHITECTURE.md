@@ -15,6 +15,7 @@ AutoQA is constructed as a decoupled, multi-tier system composed of four primary
 
 ### 1. Repository Ingestion & Analysis Engine
 - **Zip Decompression Guard**: Enforces Zip Slip prevention by validating canonical paths against target directory root.
+- **GitHub Import**: `POST /api/projects/{projectId}/repository/github` downloads a snapshot ZIP of a github.com repository (public repositories from `codeload.github.com`, private ones through the GitHub API with a user-supplied token) and feeds it through the same extraction and analysis pipeline as an uploaded archive.
 - **Repository Analyzer**: Inspects `package.json`, `pom.xml`, `requirements.txt`, and file hierarchies to automatically identify:
   - Framework: React, Next.js, Vite, Vue, Angular, Express, Node.
   - Package manager: `npm`, `yarn`, `pnpm`.
@@ -38,8 +39,8 @@ AutoQA is constructed as a decoupled, multi-tier system composed of four primary
   - Worker issues `GET /api/worker/poll`.
   - On receiving a job, worker marks status `STARTING_ENVIRONMENT`, spawns the app process, and polls the health check URL.
   - Worker marks status `RUNNING_TESTS`, launches Playwright Chromium, and runs scenario test cases.
-  - For each step, executor collects step duration, screenshots on key actions and failures, console logs, and network errors.
-  - Failed steps automatically generate a `BugFindingReport` containing reproduction steps, hypothesis, and evidence references.
+  - The executor records expectations and observations per step. Assertions use the preceding action's network/console window; a new action starts a new window. API checks use the HTTP exchange without replacing the application's DOM.
+  - Findings reference only the failed step's saved diagnostics image and recorded entries. With no diagnostics there is no automatic screenshot; passed checks retain their measured result. An explicit screenshot action is supported.
   - Worker invokes `POST /api/worker/runs/{runId}/finalize`.
 
 ### 4. Telemetry Streaming (SSE)

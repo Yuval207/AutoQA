@@ -1,734 +1,353 @@
-import { Page, BrowserContext, ConsoleMessage } from 'playwright';
-import { TestAction, StepResult } from '../types.js';
-import * as fs from 'fs';
-import * as path from 'path';
+import { errors, type Locator, type Page, type Request } from 'playwright';
+import { mkdir } from 'node:fs/promises';
+import { STATUS_CODES } from 'node:http';
+import * as path from 'node:path';
+import type { ExpectedOutcome, StepResult, TestAction } from '../types.js';
+
+type RecordedAction = Omit<TestAction, 'type'> & { type: TestAction['type'] | 'ASSERTION' };
+type Check = { passed: boolean; expected: string; observed: string };
+const statusCheck = /^status\s*(<=|>=|<|>|==|=)\s*(\d{3})$/i;
+export const isHttpExpectation = (text: string) => /^HTTP 2xx$/i.test(text.trim()) || statusCheck.test(text.trim());
+
+function displayUrl(raw: string): string {
+  const url = new URL(raw);
+  if (raw === 'about:blank') return raw;
+  return url.protocol === 'http:' || url.protocol === 'https:' ? url.origin + url.pathname : url.protocol;
+}
+
+function diagnosticText(text: string): string {
+  return text.replace(/https?:\/\/[^\s"'<>]+/gi, url => {
+    try { return displayUrl(url); } catch { return '[unreadable URL]'; }
+  })
+    .replace(/\bBearer\s+\S+/gi, 'Bearer [redacted]')
+    .replace(/((?:password|token|secret|api[_-]?key)\s*["']?\s*[:=]\s*["']?)[^\s,;"']+/gi, '$1[redacted]')
+    .replace(/\s+/g, ' ').trim().slice(0, 400);
+}
+
+function httpStatus(status: number) {
+  return `HTTP ${status}${STATUS_CODES[status] ? ` ${STATUS_CODES[status]}` : ''}`;
+}
+
+function explainStatus(status: number): string {
+  if (status === 401) return ' The server requires authentication.';
+  if (status === 403) return ' The server denied access to this resource.';
+  if (status === 404) return ' The running server could not find this resource.';
+  if (status >= 500) return ' The server could not complete the request.';
+  return '';
+}
+
+function addEntry(entries: string[], line: string) {
+  entries.push(line);
+  if (entries.length > 20) entries.shift();
+}
+
+function describeError(error: unknown): string {
+  const message = error instanceof Error ? error.message : String(error);
+  if (/ECONNREFUSED|ERR_CONNECTION_REFUSED/i.test(message)) return 'The connection was refused; the server did not accept the request.';
+  if (/ENOTFOUND|ERR_NAME_NOT_RESOLVED/i.test(message)) return 'The server name could not be resolved.';
+  if (/timeout|timed out/i.test(message)) return 'The step did not finish before its time limit.';
+  if (/target .*closed/i.test(message)) return 'The browser page closed before the step finished.';
+  return diagnosticText(message.split('\n')[0]);
+}
+
+function escapeHtml(text: string): string {
+  return text.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+}
 
 export class ActionExecutor {
-  private page: Page;
-  private baseUrl: string;
-  private apiBaseUrl: string;
-  private artifactsDir: string;
-  private runId: string;
   private consoleLogs: string[] = [];
-  private networkErrors: Array<{ url: string; status: number; method: string }> = [];
-  private lastApiResponse: { status: number; body: string } | null = null;
-  private lastApiRequest: string | null = null;
-  private lastNavigation: { target: string; requestedUrl: string; status: number | null } | null = null;
-  private lastActivity: 'api' | 'navigation' | null = null;
+  private requests = new WeakSet<Request>();
+  private network: string[] = [];
+  private api: { request: string; status: number; contentType: string; body: string } | null = null;
+  private readonly screenshotDir: string;
 
-  constructor(page: Page, baseUrl: string, artifactsDir: string, runId: string, apiBaseUrl?: string) {
-    this.page = page;
-    this.baseUrl = baseUrl;
-    this.apiBaseUrl = apiBaseUrl || baseUrl;
-    this.artifactsDir = artifactsDir;
-    this.runId = runId;
-
-    // Capture console errors
-    this.page.on('console', (msg: ConsoleMessage) => {
-      const text = msg.text();
-      if (text.includes('favicon.ico')) return;
-      if (msg.type() === 'error' || msg.type() === 'warning') {
-        this.consoleLogs.push(`[${msg.type()}] ${text}`);
+  constructor(private readonly page: Page, private readonly baseUrl: string, artifactsDir: string, runId: string,
+    private readonly apiBaseUrl = baseUrl) {
+    this.screenshotDir = path.join(artifactsDir, runId);
+    page.on('console', msg => {
+      if (['error', 'warning'].includes(msg.type()) && !msg.text().includes('favicon.ico')) {
+        addEntry(this.consoleLogs, `[${msg.type()}] ${diagnosticText(msg.text())}`);
       }
     });
-
-    // Capture failed network requests (ignore favicon.ico 404)
-    this.page.on('response', (response) => {
-      if (response.url().includes('favicon.ico')) return;
-      if (response.status() >= 400) {
-        this.networkErrors.push({
-          url: response.url(),
-          status: response.status(),
-          method: response.request().method(),
-        });
+    page.on('pageerror', error => addEntry(this.consoleLogs, `[page-error] ${diagnosticText(error.message)}`));
+    page.on('request', req => {
+      if (/^https?:/i.test(req.url()) && !req.url().includes('/favicon.ico')) this.requests.add(req);
+    });
+    page.on('response', res => {
+      const req = res.request();
+      if (this.requests.has(req) && (res.status() >= 400 || req.isNavigationRequest())) {
+        addEntry(this.network, `${req.method()} ${displayUrl(res.url())} - ${httpStatus(res.status())}`);
       }
     });
-
-    this.page.on('pageerror', (error) => {
-      this.consoleLogs.push(`[page-error] ${error.message}`);
+    page.on('requestfailed', req => {
+      if (this.requests.has(req)) {
+        addEntry(this.network, `${req.method()} ${displayUrl(req.url())} - no response: ${diagnosticText(req.failure()?.errorText || 'request failed')}`);
+      }
     });
   }
 
-  async executeAction(action: TestAction, stepIndex: number, executionId: string): Promise<StepResult> {
-    const startTime = Date.now();
-    const screenshotName = `${executionId}_step_${stepIndex}.png`;
-    const screenshotDir = path.join(this.artifactsDir, this.runId);
-
-    // Ensure directory exists
-    if (!fs.existsSync(screenshotDir)) {
-      fs.mkdirSync(screenshotDir, { recursive: true });
+  async executeAction(action: TestAction, stepIndex: number, executionId: string, hasStatusAssertion = false): Promise<StepResult> {
+    const start = Date.now();
+    const target = action.target?.trim() || '';
+    const here = () => displayUrl(this.page.url());
+    // Assertions observe the immediately preceding action, not the entire scenario.
+    if (action.type !== 'SCREENSHOT' && (!action.type.startsWith('ASSERT_') || this.api)) {
+      this.requests = new WeakSet();
+      this.consoleLogs = [];
+      this.network = [];
+      this.api = null;
     }
-
-    const screenshotPath = path.join(screenshotDir, screenshotName);
-
+    let expected = `${action.type.toLowerCase()} "${target}"`;
+    const record = (status: StepResult['status'], observed: string, screenshot?: string) =>
+      this.record(stepIndex, action, start, executionId, status, expected, observed, screenshot);
     try {
       switch (action.type) {
         case 'NAVIGATE': {
-          const url = this.resolveUrl(action.target || '/');
-          this.lastActivity = 'navigation';
-          this.lastNavigation = { target: action.target || '/', requestedUrl: url, status: null };
-          const response = await this.page.goto(url, { waitUntil: 'domcontentloaded', timeout: 30000 });
-          this.lastNavigation.status = response?.status() ?? null;
-          // Dev servers keep HMR/polling connections open, so don't block long on networkidle
-          await this.page.waitForLoadState('networkidle', { timeout: 3000 }).catch(() => {});
-          await this.captureScreenshot(screenshotPath);
-          return this.successStep(stepIndex, action, startTime, screenshotName);
+          const url = this.resolveUrl(target || '/');
+          expected = `Open ${displayUrl(url)}`;
+          const res = await this.page.goto(url, { waitUntil: 'domcontentloaded', timeout: 30000 });
+          await this.settlePage();
+          const observed = `Browser opened ${here()}${res ? ` (${httpStatus(res.status())})` : ''}.`;
+          return record(res && res.status() >= 400 ? 'FAILED' : 'PASSED', observed);
         }
-
-        case 'CLICK': {
-          const locator = this.resolveLocator(action.target || '');
-          await locator.first().click({ timeout: 10000 });
-          await this.page.waitForLoadState('networkidle', { timeout: 3000 }).catch(() => {});
-          await this.captureScreenshot(screenshotPath);
-          return this.successStep(stepIndex, action, startTime, screenshotName);
-        }
-
-        case 'FILL': {
-          const fieldLocator = this.resolveLocator(action.target || '');
-          await fieldLocator.first().fill(action.value || '', { timeout: 10000 });
-          return this.successStep(stepIndex, action, startTime, null);
-        }
-
-        case 'SELECT': {
-          const selectLocator = this.resolveLocator(action.target || '');
-          await selectLocator.first().selectOption(action.value || '', { timeout: 10000 });
-          return this.successStep(stepIndex, action, startTime, null);
-        }
-
-        case 'CHECK': {
-          const checkLocator = this.resolveLocator(action.target || '');
-          await checkLocator.first().check({ timeout: 10000 });
-          return this.successStep(stepIndex, action, startTime, null);
-        }
-
+        case 'CLICK':
+        case 'SUBMIT':
+        case 'FILL':
+        case 'SELECT':
+        case 'CHECK':
         case 'UNCHECK': {
-          const uncheckLocator = this.resolveLocator(action.target || '');
-          await uncheckLocator.first().uncheck({ timeout: 10000 });
-          return this.successStep(stepIndex, action, startTime, null);
+          const verbs = { CLICK: 'Click', SUBMIT: 'Submit', FILL: 'Fill', SELECT: 'Select an option in', CHECK: 'Check', UNCHECK: 'Uncheck' };
+          expected = `${verbs[action.type]} "${target}" on ${here()}`;
+          if (!target) return record('ERROR', 'The test plan does not name a target for this action.');
+          const locator = action.type === 'SUBMIT' && /form/i.test(target)
+            ? this.page.locator('button[type="submit"], input[type="submit"]').first()
+            : this.resolveLocator(target, !['CLICK', 'SUBMIT'].includes(action.type));
+          const options = { timeout: 10000 };
+          switch (action.type) {
+            case 'CLICK': case 'SUBMIT':
+              await locator.click(options);
+              await this.settlePage();
+              break;
+            case 'FILL': await locator.fill(action.value || '', options); break;
+            case 'SELECT': await locator.selectOption(action.value || '', options); break;
+            case 'CHECK': await locator.check(options); break;
+            case 'UNCHECK': await locator.uncheck(options); break;
+          }
+          return record('PASSED', `Completed: ${expected}.`);
         }
-
-        case 'SUBMIT': {
-          // Try to find and click a submit button
-          const submitTarget = action.target || '';
-          if (submitTarget.toLowerCase().includes('form')) {
-            await this.page.locator('button[type="submit"], input[type="submit"]').first().click({ timeout: 10000 });
-          } else {
-            const submitLocator = this.resolveLocator(submitTarget);
-            await submitLocator.click({ timeout: 10000 });
-          }
-          await this.page.waitForLoadState('networkidle', { timeout: 3000 }).catch(() => {});
-          await this.captureScreenshot(screenshotPath);
-          return this.successStep(stepIndex, action, startTime, screenshotName);
-        }
-
-        case 'ASSERT_TEXT': {
-          const textToFind = (action.target || action.value || '').trim();
-          let isVisible = false;
-          try {
-            isVisible = await this.page.getByText(textToFind, { exact: false }).first().isVisible({ timeout: 2000 }).catch(() => false);
-          } catch {}
-
-          if (!isVisible) {
-            const bodyText = await this.page.innerText('body').catch(() => '');
-            if (bodyText.toLowerCase().includes(textToFind.toLowerCase())) {
-              isVisible = true;
-            }
-          }
-
-          if (!isVisible) {
-            const content = await this.page.content().catch(() => '');
-            if (content.toLowerCase().includes(textToFind.toLowerCase())) {
-              isVisible = true;
-            }
-          }
-
-          if (!isVisible) {
-            return this.failWithEvidence(stepIndex, action, startTime, screenshotPath, screenshotName,
-              `Expected text "${textToFind}" to be visible`,
-              `Text "${textToFind}" was not found on the page`);
-          }
-          return this.successStep(stepIndex, action, startTime, null);
-        }
-
-        case 'ASSERT_VISIBLE': {
-          const locatorTarget = this.resolveLocator(action.target || '');
-          const visible = await locatorTarget.isVisible({ timeout: 10000 }).catch(() => false);
-          if (!visible) {
-            return this.failWithEvidence(stepIndex, action, startTime, screenshotPath, screenshotName,
-              `Expected "${action.target}" to be visible`,
-              `Element "${action.target}" was not found or not visible`);
-          }
-          return this.successStep(stepIndex, action, startTime, null);
-        }
-
+        case 'ASSERT_TEXT':
+        case 'ASSERT_VISIBLE':
         case 'ASSERT_URL': {
-          const expectedUrl = action.target || action.value || '';
-          const currentUrl = this.page.url();
-          const matches = currentUrl.includes(expectedUrl) || new URL(currentUrl).pathname === expectedUrl;
-          if (!matches) {
-            return this.failWithEvidence(stepIndex, action, startTime, screenshotPath, screenshotName,
-              `Expected URL to contain "${expectedUrl}"`,
-              `Current URL: ${currentUrl}`);
+          const match = target || action.value || '';
+          if (!match) return record('ERROR', 'The test plan does not specify what to check.');
+          if (action.type === 'ASSERT_URL') {
+            expected = `URL contains "${match}"`;
+            return record(this.page.url().includes(match) ? 'PASSED' : 'FAILED', `Browser URL: ${here()}.`);
           }
-          return this.successStep(stepIndex, action, startTime, null);
+          expected = action.type === 'ASSERT_TEXT' ? `See text "${match}"` : `See element "${match}"`;
+          const found = await this.visible(action.type === 'ASSERT_TEXT' ? this.page.getByText(match) : this.resolveLocator(match));
+          return record(found ? 'PASSED' : 'FAILED', `"${match}" was ${found ? 'visible' : 'not visible'} on ${here()}.`);
         }
-
         case 'SCREENSHOT': {
-          await this.captureScreenshot(screenshotPath);
-          return this.successStep(stepIndex, action, startTime, screenshotName);
+          if (this.api) {
+            expected = `Capture the response status for ${this.api.request}`;
+            const observed = `${this.api.request} returned ${httpStatus(this.api.status)}.`;
+            const name = await this.captureDiagnostics(`${executionId}_step_${stepIndex}_diagnostics.png`, stepIndex, expected, observed, this.network, this.consoleLogs);
+            if (!name) return record('ERROR', 'The requested network capture could not be saved.');
+            return record('PASSED', observed, name);
+          }
+          expected = `Capture the current view of ${here()}`;
+          const name = `${executionId}_step_${stepIndex}.png`;
+          await mkdir(this.screenshotDir, { recursive: true });
+          await this.page.screenshot({ path: path.join(this.screenshotDir, name), fullPage: true });
+          return record('PASSED', `Captured ${here()} as requested by the test.`, name);
         }
-
         case 'API_REQUEST': {
           const method = (action.value || 'GET').toUpperCase();
-          const target = action.target || '/';
-          const url = `${this.apiBaseUrl.replace(/\/+$/, '')}${target.startsWith('/') ? target : `/${target}`}`;
+          const url = `${this.apiBaseUrl.replace(/\/+$/, '')}/${target.replace(/^\/+/, '')}`;
+          const request = `${method} ${displayUrl(url)}`;
+          expected = `Receive ${hasStatusAssertion ? 'an HTTP response' : 'a successful response'} from ${request}`;
           const res = await this.page.request.fetch(url, {
-            method,
-            failOnStatusCode: false,
-            maxRedirects: 0,
-            timeout: 15000,
+            method, failOnStatusCode: false, maxRedirects: 0, timeout: 15000,
             ...(method === 'GET' || method === 'DELETE' ? {} : { data: {} }),
+          }).catch((error: unknown) => {
+            addEntry(this.network, `${request} - no response: ${describeError(error)}`);
+            throw error;
           });
-          const status = res.status();
-          const body = await res.text().catch(() => '');
-          this.lastApiResponse = { status, body };
-          this.lastApiRequest = `${method} ${url}`;
-          this.lastActivity = 'api';
-
-          // Render the HTTP exchange so the screenshot shows this endpoint's actual response
-          await this.page.setContent(renderApiResponse(method, url, status, res.headers()['content-type'] || '', body));
-          await this.captureScreenshot(screenshotPath);
-
-          if (status >= 500) {
-            return this.failStep(stepIndex, action, startTime, screenshotName,
-              `${method} ${target} should respond without a server error`,
-              `HTTP ${status}: ${body.slice(0, 300) || '(empty body)'}`);
+          try {
+            const status = res.status();
+            const observed = `${request} returned ${httpStatus(status)}.`;
+            const contentType = res.headers()['content-type']?.split(';')[0].trim().toLowerCase() || '';
+            addEntry(this.network, `${observed}${contentType ? ` Content-Type: ${contentType}` : ''}`);
+            this.api = { request, status, contentType, body: await res.text() };
+            const passed = hasStatusAssertion || res.ok();
+            return record(passed ? 'PASSED' : 'FAILED', observed + (passed ? '' : explainStatus(status)));
+          } finally {
+            await res.dispose();
           }
-          return {
-            ...this.successStep(stepIndex, action, startTime, screenshotName),
-            actualValue: `HTTP ${status}`,
-          };
         }
-
-        case 'CUSTOM': {
-          console.log(`Custom action (not automated): ${action.description}`);
-          return {
-            stepIndex,
-            actionType: action.type,
-            actionTarget: action.description || null,
-            actionValue: null,
-            status: 'SKIPPED',
-            expectedValue: null,
-            actualValue: 'Custom action - requires manual implementation',
-            errorMessage: null,
-            screenshotPath: null,
-            consoleLogs: null,
-            networkErrors: null,
-            durationMs: Date.now() - startTime,
-          };
-        }
-
+        case 'CUSTOM':
+          expected = action.description || 'Perform the manual step';
+          return record('SKIPPED', 'This step needs a manual check; the worker did not execute it.');
         default:
-          return {
-            stepIndex,
-            actionType: action.type,
-            actionTarget: action.target || null,
-            actionValue: action.value || null,
-            status: 'ERROR',
-            expectedValue: null,
-            actualValue: null,
-            errorMessage: `Unknown action type: ${action.type}`,
-            screenshotPath: null,
-            consoleLogs: null,
-            networkErrors: null,
-            durationMs: Date.now() - startTime,
-          };
+          return record('ERROR', `The worker does not support action "${action.type}".`);
       }
-    } catch (error: any) {
-      const errorMessage = error.message || String(error);
-      const cause = await this.diagnoseFailure(errorMessage);
-      await this.captureFailureScreenshot(
-        screenshotPath,
-        `${action.type} ${action.target || ''} ${action.value || ''}`.trim(),
-        errorMessage.split('\n')[0],
-        cause
-      );
-      return {
-        stepIndex,
-        actionType: action.type,
-        actionTarget: action.target || null,
-        actionValue: action.value || null,
-        status: 'ERROR',
-        expectedValue: null,
-        actualValue: cause,
-        errorMessage,
-        screenshotPath: screenshotName,
-        consoleLogs: this.consoleLogs.length > 0 ? JSON.stringify(this.consoleLogs.slice(-20)) : null,
-        networkErrors: this.networkErrors.length > 0 ? JSON.stringify(this.networkErrors.slice(-10)) : null,
-        durationMs: Date.now() - startTime,
-      };
+    } catch (error: unknown) {
+      if (error instanceof errors.TimeoutError && ['CLICK', 'SUBMIT', 'FILL', 'SELECT', 'CHECK', 'UNCHECK'].includes(action.type)) {
+        return record('ERROR', `The browser could not interact with "${target}" on ${here()} within 10 seconds. Check whether it is visible and enabled.`);
+      }
+      return record('ERROR', describeError(error));
     }
   }
 
-  /**
-   * Executes assertions based on expected outcomes after all actions are done.
-   */
-  async executeAssertions(expectedOutcomes: Array<{ description: string; source: string }>, stepIndexStart: number, executionId: string): Promise<StepResult[]> {
+  async executeAssertions(outcomes: ExpectedOutcome[], stepIndexStart: number, executionId: string): Promise<StepResult[]> {
     const results: StepResult[] = [];
-    const screenshotDir = path.join(this.artifactsDir, this.runId);
-
-    for (let i = 0; i < expectedOutcomes.length; i++) {
-      const outcome = expectedOutcomes[i];
-      const stepIndex = stepIndexStart + i;
-      const startTime = Date.now();
-      const screenshotName = `${executionId}_step_${stepIndex}.png`;
-      const screenshotPath = path.join(screenshotDir, screenshotName);
-
+    for (const outcome of outcomes) {
+      const start = Date.now();
+      const step = stepIndexStart + results.length;
+      const action: RecordedAction = { type: 'ASSERTION', target: outcome.description };
       try {
-        const passed = await this.checkExpectedOutcome(outcome.description);
-        if (passed) {
-          await this.captureScreenshot(screenshotPath).catch(() => {});
-          results.push({
-            stepIndex,
-            actionType: 'ASSERTION',
-            actionTarget: outcome.description,
-            actionValue: null,
-            status: 'PASSED',
-            expectedValue: outcome.description,
-            actualValue: 'Assertion passed',
-            errorMessage: null,
-            screenshotPath: screenshotName,
-            consoleLogs: null,
-            networkErrors: null,
-            durationMs: Date.now() - startTime,
-          });
-        } else {
-          const cause = await this.diagnoseFailure(`Expected: ${outcome.description}`);
-          await this.captureFailureScreenshot(screenshotPath, outcome.description, 'Expected outcome not observed', cause);
-          results.push({
-            stepIndex,
-            actionType: 'ASSERTION',
-            actionTarget: outcome.description,
-            actionValue: null,
-            status: 'FAILED',
-            expectedValue: outcome.description,
-            actualValue: cause,
-            errorMessage: `Expected: ${outcome.description}`,
-            screenshotPath: screenshotName,
-            consoleLogs: this.consoleLogs.length > 0 ? JSON.stringify(this.consoleLogs.slice(-20)) : null,
-            networkErrors: this.networkErrors.length > 0 ? JSON.stringify(this.networkErrors.slice(-10)) : null,
-            durationMs: Date.now() - startTime,
-          });
-        }
-      } catch (error: any) {
-        const errorMessage = error.message || String(error);
-        const cause = await this.diagnoseFailure(errorMessage);
-        await this.captureFailureScreenshot(screenshotPath, outcome.description, errorMessage.split('\n')[0], cause);
-        results.push({
-          stepIndex,
-          actionType: 'ASSERTION',
-          actionTarget: outcome.description,
-          actionValue: null,
-          status: 'ERROR',
-          expectedValue: outcome.description,
-          actualValue: cause,
-          errorMessage,
-          screenshotPath: screenshotName,
-          consoleLogs: null,
-          networkErrors: null,
-          durationMs: Date.now() - startTime,
-        });
+        const check = await this.checkOutcome(outcome.description.trim());
+        results.push(await this.record(step, action, start, executionId, check.passed ? 'PASSED' : 'FAILED', check.expected, check.observed));
+      } catch (error: unknown) {
+        results.push(await this.record(step, action, start, executionId, 'ERROR', outcome.description, describeError(error)));
       }
+      if (results[results.length - 1].status !== 'PASSED') break;
     }
-
     return results;
   }
 
-  private async checkExpectedOutcome(description: string): Promise<boolean> {
-    const trimmed = description.trim();
-    const lower = trimmed.toLowerCase();
-
-    const statusMatch = lower.match(/^status\s*(<=|>=|<|>|==|=)\s*(\d{3})$/);
-    if (statusMatch && this.lastApiResponse) {
-      const actual = this.lastApiResponse.status;
-      const expected = Number(statusMatch[2]);
-      switch (statusMatch[1]) {
-        case '<': return actual < expected;
-        case '<=': return actual <= expected;
-        case '>': return actual > expected;
-        case '>=': return actual >= expected;
-        default: return actual === expected;
-      }
+  private async checkOutcome(description: string): Promise<Check> {
+    if (!description) throw new Error('The test plan contains an empty expectation.');
+    const api = this.api;
+    if (isHttpExpectation(description)) {
+      if (!api) return { passed: false, expected: description, observed: 'No API response was received for this check.' };
+      const match = description.match(statusCheck);
+      const n = Number(match?.[2]);
+      const passed = !match ? api.status >= 200 && api.status < 300
+        : ({ '<': api.status < n, '<=': api.status <= n, '>': api.status > n, '>=': api.status >= n, '=': api.status === n, '==': api.status === n })[match[1]] === true;
+      const expected = match ? `HTTP status ${match[1]} ${n}` : 'a successful response (HTTP 200-299)';
+      return { passed, expected: `${api.request} returns ${expected}`, observed: `${api.request} returned ${httpStatus(api.status)}.${passed ? '' : explainStatus(api.status)}` };
     }
-    if (this.lastApiResponse) {
-      return this.lastApiResponse.body.toLowerCase().includes(lower);
+    if (api) {
+      if (/^JSON response$/i.test(description)) {
+        const expected = `${api.request} returns JSON`;
+        const details = `${api.request} returned ${httpStatus(api.status)} (${api.contentType || 'no content type'}).`;
+        if (!/^application\/(?:[\w.-]+\+)?json$/.test(api.contentType)) {
+          return { passed: false, expected, observed: `${details} The response was not served as JSON.` };
+        }
+        try {
+          JSON.parse(api.body);
+        } catch (error) {
+          if (!(error instanceof SyntaxError)) throw error;
+          return { passed: false, expected, observed: `${details} The body was not valid JSON.` };
+        }
+        return { passed: true, expected, observed: `${details} The response body was valid JSON.` };
+      }
+      const passed = api.body.toLowerCase().includes(description.toLowerCase());
+      return { passed, expected: `Response contains "${description}"`, observed: `${api.request} returned ${httpStatus(api.status)}; the expected text was ${passed ? 'found' : 'not found'} in the response.` };
     }
-    // 1. Direct text check: is the exact expected phrase visible on the page?
-    try {
-      const isDirectlyVisible = await this.page
-        .getByText(trimmed, { exact: false })
-        .first()
-        .isVisible({ timeout: 2000 })
-        .catch(() => false);
-      if (isDirectlyVisible) {
-        return true;
-      }
-    } catch {}
-
-    // Check innerText of body (handles JSON responses and preformatted text)
-    try {
-      const bodyText = await this.page.innerText('body').catch(() => '');
-      if (bodyText.toLowerCase().includes(lower)) {
-        return true;
-      }
-    } catch {}
-
-    // Check raw page HTML content
-    try {
-      const content = await this.page.content().catch(() => '');
-      if (content.toLowerCase().includes(lower)) {
-        return true;
-      }
-    } catch {}
-
-    // 2. Check for URL/navigation assertions
-    if (lower.includes("reaches") || lower.includes("redirected to") || lower.includes("navigate")) {
-      const urlPart = description.replace(/.*(?:reaches|redirected to|navigat\w+ to)\s+(?:the\s+)?/i, "").trim();
-      const currentUrl = this.page.url();
-      if (currentUrl.toLowerCase().includes(urlPart.toLowerCase().replace(/\s+/g, ""))) {
-        return true;
-      }
+    const url = new URL(this.page.url());
+    const pathCheck = description.match(/^page path:\s*(\/\S*)$/i)
+      || description.match(/(?:reaches|redirected to|navigates? to|remains on|stays on)\s+(\/\S*)$/i);
+    if (pathCheck) {
+      const passed = url.origin === new URL(this.baseUrl).origin && url.pathname === pathCheck[1];
+      return { passed, expected: `Browser stays on ${pathCheck[1]}`, observed: `Browser ended at ${displayUrl(url.href)}.` };
+    }
+    const titleCheck = description.match(/^page title:\s*(.+)$/i);
+    if (titleCheck) {
       const title = await this.page.title();
-      if (title.toLowerCase().includes(urlPart.toLowerCase())) {
-        return true;
-      }
-      return await this.page.getByText(urlPart, { exact: false }).first()
-        .isVisible({ timeout: 2000 }).catch(() => false);
+      return { passed: title === titleCheck[1], expected: `Page title is "${titleCheck[1]}"`, observed: `Title on ${url.pathname}: "${title}".` };
     }
-
-    // 3. Check for error message assertions (when expecting negative behavior)
-    if (lower.includes("error") || lower.includes("invalid") || lower.includes("failed") || lower.includes("wrong")) {
-      const hasError = await this.page
-        .locator('[class*="error"], [role="alert"], .error, .alert-danger, .text-red, .text-danger')
-        .first()
-        .isVisible({ timeout: 2000 }).catch(() => false);
-      if (hasError) return true;
-
-      return await this.page.getByText(/error|invalid|incorrect|wrong|failed/i).first()
-        .isVisible({ timeout: 2000 }).catch(() => false);
+    const marker = description.match(/^visible (heading|label):\s*(.+)$/i);
+    if (marker) {
+      const locator = marker[1].toLowerCase() === 'heading' ? this.page.getByRole('heading', { name: marker[2], exact: true })
+        : this.page.getByText(marker[2], { exact: true }).and(this.page.locator('label'));
+      const passed = await this.visible(locator);
+      return { passed, expected: `See the ${marker[1]} "${marker[2]}"`, observed: `The ${marker[1]} "${marker[2]}" was ${passed ? 'visible' : 'not visible'} on ${displayUrl(url.href)}.` };
     }
+    const text = description.match(/^visible text:\s*(.+)$/i)?.[1] || description.match(/["\u201c]([^"\u201d]+)["\u201d]/)?.[1] || description;
+    const passed = await this.visible(this.page.getByText(text));
+    return { passed, expected: `See "${text}" on the page`, observed: `"${text}" was ${passed ? 'visible' : 'not visible'} on ${displayUrl(url.href)}.` };
+  }
 
-    // 4. Check for quoted text in description
-    const textMatch = description.match(/["\u201c]([^"\u201d]+)["\u201d]/);
-    if (textMatch) {
-      return await this.page.getByText(textMatch[1], { exact: false }).first()
-        .isVisible({ timeout: 2000 }).catch(() => false);
+  private async visible(locator: Locator): Promise<boolean> {
+    try {
+      await locator.and(this.page.locator(':visible')).first().waitFor({ state: 'visible', timeout: 3000 });
+      return true;
+    } catch (error) {
+      if (error instanceof errors.TimeoutError) return false;
+      throw error;
     }
+  }
 
-    // 5. Check for unauthenticated state
-    if (lower.includes("unauthenticated") || lower.includes("remains on") || lower.includes("stays on")) {
-      const url = this.page.url();
-      if (url.includes("login") || url.includes("signin") || url.includes("auth")) {
-        return true;
-      }
-      return await this.page.locator("form, [type=\"password\"]").first()
-        .isVisible({ timeout: 2000 }).catch(() => false);
+  private async settlePage() {
+    try {
+      await this.page.waitForLoadState('networkidle', { timeout: 3000 });
+    } catch (error) {
+      if (!(error instanceof errors.TimeoutError)) throw error; // Dev servers can keep polling indefinitely.
     }
-
-    // If the expected outcome text was not visible, return false
-    return false;
   }
 
   private resolveUrl(target: string): string {
-    if (target.startsWith('http://') || target.startsWith('https://')) {
-      return target;
-    }
-    // Handle "the login page", "login page", "/login" etc.
-    const cleaned = target
-      .replace(/^the\s+/i, '')
-      .replace(/\s+page$/i, '')
-      .replace(/\s+/g, '')
-      .toLowerCase();
-
-    const baseClean = this.baseUrl.replace(/\/+$/, '');
-    if (cleaned === '/' || cleaned === 'home' || cleaned === 'homepage' || cleaned === '') {
-      return baseClean;
-    }
-    const pathPart = cleaned.startsWith('/') ? cleaned : `/${cleaned}`;
-    return `${baseClean}${pathPart}`;
+    if (/^https?:\/\//i.test(target)) return target;
+    const base = this.baseUrl.replace(/\/+$/, '');
+    if (target.startsWith('/')) return base + target;
+    const name = target.replace(/^the\s+/i, '').replace(/\s+page$/i, '').replace(/\s+/g, '').toLowerCase();
+    return `${base}/${/^(home|homepage)$/.test(name) ? '' : name}`;
   }
 
-  private resolveLocator(target: string) {
-    if (!target) return this.page.locator('body');
-
-    const cleanTarget = target.trim();
-    if (cleanTarget.startsWith('#') || cleanTarget.startsWith('.') || cleanTarget.startsWith('[')) {
-      return this.page.locator(cleanTarget);
+  private resolveLocator(target: string, fieldOnly = false): Locator {
+    if (/^[#.\[]/.test(target)) return this.page.locator(target).first();
+    const re = (s: string) => new RegExp(s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'i');
+    const role = target.match(/\b(button|btn|link)\b/i);
+    if (role) {
+      const name = target.replace(role[0], '').trim();
+      return this.page.getByRole(role[0].toLowerCase() === 'link' ? 'link' : 'button', name ? { name: re(name) } : {}).first();
     }
-
-    const lowerTarget = cleanTarget.toLowerCase();
-    const regex = new RegExp(cleanTarget.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'i');
-
-    // Button detection
-    if (lowerTarget.includes('button') || lowerTarget.includes('btn')) {
-      const buttonText = cleanTarget.replace(/\b(button|btn)\b/gi, '').trim();
-      if (buttonText) {
-        return this.page.getByRole('button', { name: new RegExp(buttonText, 'i') });
-      }
-      return this.page.getByRole('button').first();
-    }
-
-    // Link detection
-    if (lowerTarget.includes('link')) {
-      const linkText = cleanTarget.replace(/\b(link)\b/gi, '').trim();
-      if (linkText) {
-        return this.page.getByRole('link', { name: new RegExp(linkText, 'i') });
-      }
-    }
-
-    // Input field detection
-    const fieldPatterns = [
-      /(?:the\s+)?(\w+)\s+(?:field|input|textbox)/i,
-      /(?:the\s+)?(\w+)\s+(?:text\s*box)/i,
-    ];
-    for (const pattern of fieldPatterns) {
-      const match = cleanTarget.match(pattern);
-      if (match) {
-        const fieldName = match[1];
-        return this.page.locator(`input#${fieldName}, textarea#${fieldName}`).or(
-          this.page.locator(`input[name="${fieldName}"], textarea[name="${fieldName}"]`).or(
-            this.page.getByLabel(new RegExp(fieldName, 'i')).or(
-              this.page.getByPlaceholder(new RegExp(fieldName, 'i')).or(
-                this.page.locator(`#${fieldName}`)
-              )
-            )
-          )
-        ).first();
-      }
-    }
-
-    // Try CSS id, name, testid, label, placeholder, button, or text with case-insensitive matching
-    return this.page.locator(`input#${cleanTarget}, textarea#${cleanTarget}`).or(
-      this.page.locator(`input[name="${cleanTarget}"], textarea[name="${cleanTarget}"]`).or(
-        this.page.locator(`input[data-testid="${cleanTarget}"], textarea[data-testid="${cleanTarget}"]`).or(
-          this.page.locator(`#${cleanTarget}`).or(
-            this.page.locator(`[name="${cleanTarget}"]`).or(
-              this.page.locator(`[data-testid="${cleanTarget}"]`).or(
-                this.page.getByRole('button', { name: regex }).or(
-                  this.page.getByRole('link', { name: regex }).or(
-                    this.page.getByLabel(regex).or(
-                      this.page.getByPlaceholder(regex).or(
-                        this.page.getByText(regex)
-                      )
-                    )
-                  )
-                )
-              )
-            )
-          )
-        )
-      )
-    ).first();
+    const field = target.match(/(?:the\s+)?(\w+)\s+(?:field|input|text\s*box)/i)?.[1] || target;
+    const attr = JSON.stringify(field);
+    const fields = this.page.locator(`[id=${attr}], [name=${attr}], [data-testid=${attr}]`)
+      .or(this.page.getByLabel(re(field))).or(this.page.getByPlaceholder(re(field)));
+    if (fieldOnly) return fields.first();
+    return fields.or(this.page.getByRole('button', { name: re(field) })).or(this.page.getByRole('link', { name: re(field) }))
+      .or(this.page.getByText(re(field))).first();
   }
 
-  private successStep(stepIndex: number, action: TestAction, startTime: number, screenshotName: string | null): StepResult {
+  private async record(stepIndex: number, action: RecordedAction, start: number, executionId: string,
+    status: StepResult['status'], expected: string, observed: string, screenshotPath: string | null = null): Promise<StepResult> {
+    const consoleLines = [...this.consoleLogs];
+    const network = [...this.network];
+    const failed = status === 'FAILED' || status === 'ERROR';
+    if (failed && (network.length || consoleLines.length)) {
+      screenshotPath = await this.captureDiagnostics(`${executionId}_step_${stepIndex}_diagnostics.png`, stepIndex, expected, observed, network, consoleLines);
+    }
     return {
-      stepIndex,
-      actionType: action.type,
-      actionTarget: action.target || null,
-      actionValue: action.value || null,
-      status: 'PASSED',
-      expectedValue: null,
-      actualValue: 'Action completed successfully',
-      errorMessage: null,
-      screenshotPath: screenshotName,
-      consoleLogs: null,
-      networkErrors: null,
-      durationMs: Date.now() - startTime,
+      stepIndex, actionType: action.type, actionTarget: action.target || action.description || null,
+      actionValue: action.value || null, status, expectedValue: expected, actualValue: observed,
+      errorMessage: failed ? `Expected: ${expected}. ${observed}` : null, screenshotPath,
+      consoleLogs: consoleLines.length ? JSON.stringify(consoleLines) : null,
+      networkErrors: network.length ? JSON.stringify(network) : null, durationMs: Date.now() - start,
     };
   }
 
-  private failStep(stepIndex: number, action: TestAction, startTime: number, screenshotName: string | null,
-    expected: string, actual: string): StepResult {
-    return {
-      stepIndex,
-      actionType: action.type,
-      actionTarget: action.target || null,
-      actionValue: action.value || null,
-      status: 'FAILED',
-      expectedValue: expected,
-      actualValue: actual,
-      errorMessage: `Assertion failed: ${expected}`,
-      screenshotPath: screenshotName,
-      consoleLogs: this.consoleLogs.length > 0 ? JSON.stringify(this.consoleLogs.slice(-20)) : null,
-      networkErrors: this.networkErrors.length > 0 ? JSON.stringify(this.networkErrors.slice(-10)) : null,
-      durationMs: Date.now() - startTime,
-    };
-  }
-
-  private async captureScreenshot(filePath: string): Promise<void> {
+  private async captureDiagnostics(name: string, step: number, expected: string, observed: string, network: string[], consoleLines: string[]): Promise<string | null> {
+    let report: Page | undefined;
     try {
-      await this.page.screenshot({ path: filePath, fullPage: true });
-    } catch (e) {
-      console.error('Screenshot capture failed:', e);
-    }
-  }
-
-  private async failWithEvidence(stepIndex: number, action: TestAction, startTime: number, screenshotPath: string,
-    screenshotName: string, expected: string, actual: string): Promise<StepResult> {
-    const cause = await this.diagnoseFailure(actual);
-    await this.captureFailureScreenshot(screenshotPath, expected, actual, cause);
-    return { ...this.failStep(stepIndex, action, startTime, screenshotName, expected, actual), actualValue: `${actual}. ${cause}` };
-  }
-
-  /**
-   * Builds a failure-specific explanation from what was actually observed
-   * (API response, redirects, HTTP status, JS errors, failed requests, page contents).
-   */
-  async diagnoseFailure(errorMessage: string | null): Promise<string> {
-    const message = errorMessage || '';
-
-    if (/ECONNREFUSED|ERR_CONNECTION_REFUSED/i.test(message)) {
-      const host = this.lastActivity === 'api' ? this.apiBaseUrl : this.baseUrl;
-      return `Connection refused: nothing is listening on ${host}. The app/backend is not running or crashed.`;
-    }
-
-    if (this.lastActivity === 'api' && this.lastApiResponse) {
-      const { status, body } = this.lastApiResponse;
-      const snippet = body.replace(/\s+/g, ' ').trim().slice(0, 200) || '(empty body)';
-      if (status >= 500) return `Backend returned HTTP ${status} (server error). Response: ${snippet}`;
-      return `Backend returned HTTP ${status}, but the response did not match the expectation. Response: ${snippet}`;
-    }
-
-    const currentUrl = this.page.url();
-    const nav = this.lastNavigation;
-    if (nav) {
-      const routeParam = nav.target.match(/\/:([A-Za-z_]\w*)/);
-      if (routeParam) {
-        return `Route parameter ":${routeParam[1]}" was never filled in. The test opened the literal URL "${nav.target}", which is not a real page in the app.`;
-      }
-
-      const requestedPath = safePathname(nav.requestedUrl);
-      const finalPath = safePathname(currentUrl);
-      if (nav.status !== null && nav.status >= 400) {
-        return `Server responded HTTP ${nav.status} for ${requestedPath}, so the page never loaded.`;
-      }
-      if (finalPath !== null && requestedPath !== null && finalPath !== requestedPath) {
-        if (/login|signin|sign-in|auth/i.test(finalPath)) {
-          return `${requestedPath} redirected to ${finalPath}: the page is protected by login and the test ran without an authenticated session.`;
-        }
-        return `${requestedPath} redirected to ${finalPath}, so the expected content was never shown.`;
-      }
-    }
-
-    const pageError = this.consoleLogs.find((l) => l.startsWith('[page-error]'));
-    if (pageError) {
-      return `The page threw an uncaught JavaScript error: ${pageError.replace('[page-error] ', '').slice(0, 200)}`;
-    }
-
-    const networkError = this.networkErrors.find((e) => e.status >= 500) || this.networkErrors[0];
-    if (networkError) {
-      return `${networkError.method} ${networkError.url} failed with HTTP ${networkError.status} while the page was loading.`;
-    }
-
-    if (/timeout/i.test(message)) {
-      return `${message.split('\n')[0]} (on ${currentUrl}). The target element never appeared on this page.`;
-    }
-
-    const bodyText = (await this.page.innerText('body').catch(() => '')).trim();
-    if (!bodyText) {
-      return `Page ${currentUrl} rendered blank: no route matched or the app failed to render.`;
-    }
-
-    const title = await this.page.title().catch(() => '');
-    const heading = (await this.page.locator('h1, h2').first().innerText({ timeout: 1000 }).catch(() => '')).trim();
-    const shown = heading || title || bodyText.slice(0, 80);
-    return `Page ${currentUrl} loaded and shows "${shown.replace(/\s+/g, ' ').slice(0, 80)}", but the expected content was not on it.`;
-  }
-
-  /**
-   * Viewport screenshot with a banner explaining the failure, so the image is self-explanatory.
-   */
-  private async captureFailureScreenshot(filePath: string, expected: string, actual: string, cause: string): Promise<void> {
-    const nav = this.lastNavigation;
-    const lines = [
-      'AUTOQA: STEP FAILED',
-      `Expected : ${expected}`,
-      `Actual   : ${actual}`,
-      this.lastActivity === 'navigation' && nav
-        ? `Opened   : ${nav.target}  ->  Now on: ${this.page.url()}${nav.status !== null ? `  (HTTP ${nav.status})` : ''}`
-        : this.lastActivity === 'api' && this.lastApiRequest
-        ? `Request  : ${this.lastApiRequest}${this.lastApiResponse ? `  ->  HTTP ${this.lastApiResponse.status}` : ''}`
-        : `URL      : ${this.page.url()}`,
-      `Cause    : ${cause}`,
-    ];
-
-    let shot: Buffer;
-    try {
-      shot = await this.page.screenshot({ fullPage: false });
-    } catch (e) {
-      console.error('Screenshot capture failed:', e);
-      return;
-    }
-
-    // Compose banner + screenshot on a separate page so the app's own content is never covered or altered
-    const composer = await this.page.context().newPage()
-      .catch(() => this.page.context().browser()?.newPage() ?? null)
-      .catch(() => null);
-    if (!composer) {
-      fs.writeFileSync(filePath, shot);
-      return;
-    }
-    try {
-      await composer.setViewportSize(this.page.viewportSize() || { width: 1280, height: 720 });
-      await composer.setContent(`<!doctype html><html><body style="margin:0;background:#0f172a">
-  <div style="background:#b91c1c;color:#fff;font:13px/1.5 ui-monospace,Consolas,monospace;padding:12px 16px;white-space:pre-wrap;word-break:break-word;border-bottom:3px solid #fecaca">${escapeHtml(lines.join('\n'))}</div>
-  <img style="display:block;width:100%" src="data:image/png;base64,${shot.toString('base64')}">
-</body></html>`);
-      await composer.screenshot({ path: filePath, fullPage: true });
-    } catch (e) {
-      console.error('Failure screenshot composition failed:', e);
-      fs.writeFileSync(filePath, shot);
+      report = await this.page.context().newPage();
+      const section = (label: string, lines: string[]) => lines.length ? `<h2>${label}</h2><pre>${escapeHtml(lines.join('\n'))}</pre>` : '';
+      await report.setContent(`<!doctype html><meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'">
+        <style>body{background:#0f172a;color:#e2e8f0;font:18px/1.5 system-ui;margin:32px}h2{font-size:18px;color:#93c5fd}pre,p{white-space:pre-wrap;overflow-wrap:anywhere}pre{background:#020617;padding:16px;font:16px/1.5 monospace}</style>
+        <h1>Step ${step} &middot; Recorded diagnostics</h1><p><b>Expected:</b> ${escapeHtml(expected)}<br><b>Observed:</b> ${escapeHtml(observed)}</p>
+        ${section('Network', network)}${section('Browser console', consoleLines)}`);
+      await mkdir(this.screenshotDir, { recursive: true });
+      await report.screenshot({ path: path.join(this.screenshotDir, name), fullPage: true, timeout: 5000 });
+      return name;
+    } catch (error) {
+      console.warn('Could not capture diagnostics image; the recorded entries are still in the step report:', describeError(error));
+      return null;
     } finally {
-      await composer.close().catch(() => {});
+      if (report && !report.isClosed()) await report.close().catch(error => console.warn('Could not close diagnostics page:', describeError(error)));
     }
   }
-
-  getConsoleLogs(): string[] {
-    return [...this.consoleLogs];
-  }
-
-  getNetworkErrors(): Array<{ url: string; status: number; method: string }> {
-    return [...this.networkErrors];
-  }
-}
-
-function safePathname(url: string): string | null {
-  try {
-    const pathname = new URL(url).pathname;
-    return pathname.length > 1 ? pathname.replace(/\/+$/, '') : pathname;
-  } catch {
-    return null;
-  }
-}
-
-function escapeHtml(s: string): string {
-  return s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
-}
-
-function renderApiResponse(method: string, url: string, status: number, contentType: string, body: string): string {
-  let pretty = body;
-  try {
-    pretty = JSON.stringify(JSON.parse(body), null, 2);
-  } catch {}
-  if (pretty.length > 4000) pretty = `${pretty.slice(0, 4000)}\n... (truncated)`;
-  const color = status >= 500 ? '#f43f5e' : status >= 400 ? '#f59e0b' : '#10b981';
-  return `<!doctype html><html><body style="margin:0;background:#0f172a;color:#e2e8f0;font-family:ui-monospace,Consolas,monospace;padding:32px">
-  <div style="font-size:13px;color:#94a3b8;margin-bottom:8px">API REQUEST</div>
-  <div style="font-size:20px;margin-bottom:20px"><b>${escapeHtml(method)}</b> ${escapeHtml(url)}</div>
-  <div style="font-size:13px;color:#94a3b8;margin-bottom:8px">RESPONSE</div>
-  <div style="font-size:28px;font-weight:bold;color:${color};margin-bottom:6px">HTTP ${status}</div>
-  <div style="font-size:12px;color:#64748b;margin-bottom:16px">${escapeHtml(contentType || 'no content-type')}</div>
-  <pre style="background:#020617;border:1px solid #1e293b;border-radius:8px;padding:16px;white-space:pre-wrap;word-break:break-all;font-size:13px">${escapeHtml(pretty || '(empty body)')}</pre>
-</body></html>`;
 }

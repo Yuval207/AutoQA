@@ -12,7 +12,7 @@ AutoQA is an autonomous software testing platform that accepts a source-code rep
 ## Key Capabilities
 
 1. **Repository Ingestion & Safe Extraction**
-   - Upload any web application source code as a `.zip` archive.
+   - Upload any web application source code as a `.zip` archive, or import it straight from a GitHub repository link (public, or private with an access token).
    - Guarded by Zip Slip protection, directory traversal mitigation, and disk quota enforcement.
    - Automatically detects framework (React, Next.js, Vite, Vue, Angular, Express, Node, etc.), package manager (`npm`, `yarn`, `pnpm`), and recommended startup scripts.
 
@@ -21,6 +21,7 @@ AutoQA is an autonomous software testing platform that accepts a source-code rep
    - Translates human-readable test steps into typed Playwright browser actions (`NAVIGATE`, `CLICK`, `FILL`, `SELECT`, `ASSERT_TEXT`, `ASSERT_VISIBLE`).
    - Categorizes scenarios (Positive, Negative, Boundary) with confidence and priority ratings.
    - Human-in-the-loop scenario review and approval workflow.
+   - Without a feature spec, auto-detection creates smoke checks with a source file, a concrete route and a verifiable expectation. It recognizes simple Express GET handlers (including literal router mounts), HTML titles/headings, and supported React routes with a static heading or label. Where a handler explicitly returns JSON, an HTML fallback page does not pass, even with HTTP 200. Supply a spec for login flows, mutations, fixture IDs, or routes it cannot verify; AutoQA does not invent a `/health` endpoint.
 
 3. **Autonomous Execution & Environment Management**
    - Provisions an isolated child process running the target application server.
@@ -29,14 +30,14 @@ AutoQA is an autonomous software testing platform that accepts a source-code rep
 
 4. **Real-time Telemetry & Evidence-backed Bug Reports**
    - Live execution progress stream via Server-Sent Events (SSE).
-   - Step-by-step trace showing action status, execution latency, and full-resolution screenshot captures.
-   - Automatic defect identification when DOM assertions fail or unhandled client-side exceptions occur.
+   - Step-by-step trace showing what was expected and what was observed: the HTTP method, path and status, final browser location, title, or visible text. Successful checks do not attach a generic page screenshot.
+   - Failed checks show their expected and observed behavior alongside any recorded client-side exceptions.
    - Generates actionable Bug Finding reports including:
      - Failure severity (`CRITICAL`, `HIGH`, `MEDIUM`, `LOW`) and category.
      - Side-by-side Expected vs Actual behavior.
      - Reproducible step sequence.
-     - Captured evidence screenshot preview.
-     - Console error logs and failed network request traces.
+     - Expandable network and console entries recorded during the action being checked, plus a diagnostics image when those entries exist. This is a snapshot of Playwright observations, not a screenshot of Chrome DevTools or an error banner over the app.
+     - With no diagnostic events the report shows the observation without inventing an image. An explicit `- Take a screenshot` step still captures the requested view.
 
 ---
 
@@ -127,4 +128,20 @@ A pre-packaged demo app with working and broken features is included in `demo-ap
    - *Apply valid discount coupon* (Positive)
    - *Apply promotional discount code* (Broken feature that triggers client exception and assertion failure!)
 6. Click **"Trigger Test Run"** and watch the live telemetry stream!
-7. Once finished, inspect the discovered defect report with screenshot evidence and root-cause diagnostic.
+7. Once finished, expand the failed check to compare its expectation with the observed result and recorded browser diagnostics.
+
+For an existing auto-generated plan, restart the backend and worker with the current code, then choose **Test Plan → Auto-Detect from Codebase**, review the checks and run again. Previous executions keep their original observations; re-detection does not manufacture evidence for past runs.
+
+---
+
+## Testing a GitHub Repository
+
+Instead of uploading a ZIP, you can point AutoQA at a GitHub repository:
+
+1. Click **"New Project"**, enter a name, and continue.
+2. Under **Repository Source**, choose **GitHub Repository** and paste the link, e.g. `https://github.com/owner/repo` or a branch link such as `https://github.com/owner/repo/tree/develop`.
+3. Optionally enter a **Branch**. Without one, the repository's default branch is used.
+4. For a private repository, add a GitHub **access token** that can read the repository contents (a fine-grained token with *Contents: Read-only*, or a classic token with the `repo` scope). The token is used only for that download and is never stored.
+5. Click **"Import & Analyze"**. AutoQA downloads the code, detects the framework and startup command, and generates test scenarios. From there, confirm the environment, approve scenarios, and trigger a test run as usual.
+
+The same import is available over the API: `POST /api/projects/{projectId}/repository/github` with the JSON body `{"url": "https://github.com/owner/repo", "branch": "optional", "accessToken": "optional"}`.

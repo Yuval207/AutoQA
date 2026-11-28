@@ -14,6 +14,9 @@ import {
   Sliders,
   Check,
   AlertTriangle,
+  Github,
+  GitBranch,
+  KeyRound,
 } from 'lucide-react';
 
 export const NewProject: React.FC = () => {
@@ -29,8 +32,12 @@ export const NewProject: React.FC = () => {
   const [description, setDescription] = useState('');
   const [createdProject, setCreatedProject] = useState<Project | null>(null);
 
-  // Step 2: Upload
+  // Step 2: Repository source (ZIP upload or GitHub import)
+  const [sourceMode, setSourceMode] = useState<'zip' | 'github'>('zip');
   const [selectedFile, setSelectedFile] = useState<File | null>(null);
+  const [githubUrl, setGithubUrl] = useState('');
+  const [githubBranch, setGithubBranch] = useState('');
+  const [githubToken, setGithubToken] = useState('');
 
   // Step 3: Environment Configuration & Architecture Discovery
   const [analysis, setAnalysis] = useState<ArchitectureAnalysis | null>(null);
@@ -90,6 +97,36 @@ export const NewProject: React.FC = () => {
     }
   };
 
+  // Shared by ZIP upload and GitHub import: apply the detected architecture and continue to step 3
+  const applyRepositoryResult = (updated: Project) => {
+    setCreatedProject(updated);
+
+    // Parse Deep Architecture Analysis
+    let arch: ArchitectureAnalysis | null = null;
+    try {
+      const repo = (updated as any).repository;
+      if (repo?.analysisResult) {
+        const raw = JSON.parse(repo.analysisResult);
+        arch = raw.architectureAnalysis || null;
+      }
+    } catch {}
+
+    setAnalysis(arch);
+
+    if (arch?.recommendedProfile) {
+      applyProfile(arch.recommendedProfile);
+    } else {
+      const env = (updated as any).environment;
+      setInstallCommand(env?.installCommand || updated.installCommand || 'npm install');
+      setStartupCommand(env?.startupCommand || updated.startupCommand || 'npm start');
+      setPort(env?.port || updated.port || 3000);
+      setHealthCheckPath(env?.healthCheckPath || updated.healthCheckPath || '/');
+      setWorkingDirectory('.');
+    }
+
+    setStep(3);
+  };
+
   // Step 2 Submit: Upload Zip
   const handleUploadZip = async () => {
     if (!createdProject || !selectedFile) return;
@@ -98,34 +135,30 @@ export const NewProject: React.FC = () => {
 
     try {
       const updated = await api.uploadRepository(createdProject.id, selectedFile);
-      setCreatedProject(updated);
-
-      // Parse Deep Architecture Analysis
-      let arch: ArchitectureAnalysis | null = null;
-      try {
-        const repo = (updated as any).repository;
-        if (repo?.analysisResult) {
-          const raw = JSON.parse(repo.analysisResult);
-          arch = raw.architectureAnalysis || null;
-        }
-      } catch {}
-
-      setAnalysis(arch);
-
-      if (arch?.recommendedProfile) {
-        applyProfile(arch.recommendedProfile);
-      } else {
-        const env = (updated as any).environment;
-        setInstallCommand(env?.installCommand || updated.installCommand || 'npm install');
-        setStartupCommand(env?.startupCommand || updated.startupCommand || 'npm start');
-        setPort(env?.port || updated.port || 3000);
-        setHealthCheckPath(env?.healthCheckPath || updated.healthCheckPath || '/');
-        setWorkingDirectory('.');
-      }
-
-      setStep(3);
+      applyRepositoryResult(updated);
     } catch (err: any) {
       setError(err.message || 'Failed to upload and analyze repository archive');
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  // Step 2 Submit: Import from GitHub
+  const handleImportGitHub = async () => {
+    if (!createdProject || !githubUrl.trim()) return;
+    setError(null);
+    setLoading(true);
+
+    try {
+      const updated = await api.importGitHubRepository(createdProject.id, {
+        url: githubUrl.trim(),
+        branch: githubBranch.trim() || undefined,
+        accessToken: githubToken.trim() || undefined,
+      });
+      setGithubToken('');
+      applyRepositoryResult(updated);
+    } catch (err: any) {
+      setError(err.message || 'Failed to import and analyze GitHub repository');
     } finally {
       setLoading(false);
     }
@@ -248,7 +281,7 @@ export const NewProject: React.FC = () => {
             2
           </div>
           <span className={`text-sm font-semibold ${step >= 2 ? 'text-white' : 'text-slate-500'}`}>
-            Upload Archive
+            Repository Source
           </span>
         </div>
         <div className="h-0.5 w-12 bg-slate-800" />
@@ -321,7 +354,7 @@ export const NewProject: React.FC = () => {
                   <span className="w-5 h-5 border-2 border-white/30 border-t-white rounded-full animate-spin" />
                 ) : (
                   <>
-                    <span>Next: Repository Archive</span>
+                    <span>Next: Repository Source</span>
                     <ArrowRight className="w-4 h-4" />
                   </>
                 )}
@@ -331,41 +364,146 @@ export const NewProject: React.FC = () => {
         </div>
       )}
 
-      {/* STEP 2: Upload Archive */}
+      {/* STEP 2: Repository Source */}
       {step === 2 && (
         <div className="bg-slate-900/60 backdrop-blur-xl border border-slate-800 rounded-2xl p-6 sm:p-8 shadow-2xl">
           <div className="mb-6">
-            <h2 className="text-xl font-bold text-white">Upload Repository Archive</h2>
+            <h2 className="text-xl font-bold text-white">
+              {sourceMode === 'zip' ? 'Upload Repository Archive' : 'Import from GitHub'}
+            </h2>
             <p className="text-slate-400 text-sm mt-1">
-              Upload a .zip file containing your application source code for automatic framework detection
+              {sourceMode === 'zip'
+                ? 'Upload a .zip file containing your application source code for automatic framework detection'
+                : 'Paste a GitHub repository link. AutoQA downloads the code, detects the framework and generates test scenarios'}
             </p>
           </div>
 
+          {/* Source Selector */}
+          <div className="mb-6 grid grid-cols-2 gap-2 p-1 rounded-xl bg-slate-950/60 border border-slate-800">
+            <button
+              type="button"
+              onClick={() => setSourceMode('zip')}
+              disabled={loading}
+              className={`flex items-center justify-center gap-2 py-2 rounded-lg text-xs font-semibold transition-all ${
+                sourceMode === 'zip' ? 'bg-indigo-600 text-white shadow' : 'text-slate-400 hover:text-white'
+              }`}
+            >
+              <Upload className="w-3.5 h-3.5" />
+              <span>ZIP Archive</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => setSourceMode('github')}
+              disabled={loading}
+              className={`flex items-center justify-center gap-2 py-2 rounded-lg text-xs font-semibold transition-all ${
+                sourceMode === 'github' ? 'bg-indigo-600 text-white shadow' : 'text-slate-400 hover:text-white'
+              }`}
+            >
+              <Github className="w-3.5 h-3.5" />
+              <span>GitHub Repository</span>
+            </button>
+          </div>
+
           <div className="space-y-6">
-            {/* Drop Zone */}
-            <label className="border-2 border-dashed border-slate-800 hover:border-indigo-500/50 rounded-2xl p-8 flex flex-col items-center justify-center cursor-pointer bg-slate-950/40 hover:bg-slate-900/40 transition-all group">
-              <input
-                type="file"
-                accept=".zip"
-                className="hidden"
-                onChange={(e) => {
-                  if (e.target.files && e.target.files[0]) {
-                    setSelectedFile(e.target.files[0]);
-                  }
+            {sourceMode === 'zip' ? (
+              /* Drop Zone */
+              <label className="border-2 border-dashed border-slate-800 hover:border-indigo-500/50 rounded-2xl p-8 flex flex-col items-center justify-center cursor-pointer bg-slate-950/40 hover:bg-slate-900/40 transition-all group">
+                <input
+                  type="file"
+                  accept=".zip"
+                  className="hidden"
+                  onChange={(e) => {
+                    if (e.target.files && e.target.files[0]) {
+                      setSelectedFile(e.target.files[0]);
+                    }
+                  }}
+                />
+                <div className="w-14 h-14 rounded-2xl bg-indigo-500/10 border border-indigo-500/20 flex items-center justify-center text-indigo-400 group-hover:scale-105 transition-transform mb-4">
+                  <Upload className="w-7 h-7" />
+                </div>
+                <span className="text-sm font-semibold text-white group-hover:text-indigo-300 transition-colors">
+                  {selectedFile ? selectedFile.name : 'Click to select a ZIP archive'}
+                </span>
+                <span className="text-xs text-slate-500 mt-1">
+                  {selectedFile
+                    ? `${(selectedFile.size / 1024).toFixed(1)} KB selected`
+                    : 'Supports standard Node, React, Next, Express, or Static HTML zip repositories'}
+                </span>
+              </label>
+            ) : (
+              <form
+                id="github-import-form"
+                onSubmit={(e) => {
+                  e.preventDefault();
+                  handleImportGitHub();
                 }}
-              />
-              <div className="w-14 h-14 rounded-2xl bg-indigo-500/10 border border-indigo-500/20 flex items-center justify-center text-indigo-400 group-hover:scale-105 transition-transform mb-4">
-                <Upload className="w-7 h-7" />
-              </div>
-              <span className="text-sm font-semibold text-white group-hover:text-indigo-300 transition-colors">
-                {selectedFile ? selectedFile.name : 'Click to select a ZIP archive'}
-              </span>
-              <span className="text-xs text-slate-500 mt-1">
-                {selectedFile
-                  ? `${(selectedFile.size / 1024).toFixed(1)} KB selected`
-                  : 'Supports standard Node, React, Next, Express, or Static HTML zip repositories'}
-              </span>
-            </label>
+                className="space-y-4"
+              >
+                <div>
+                  <label className="block text-xs font-semibold text-slate-300 uppercase tracking-wider mb-2">
+                    Repository URL *
+                  </label>
+                  <input
+                    type="text"
+                    required
+                    value={githubUrl}
+                    onChange={(e) => setGithubUrl(e.target.value)}
+                    placeholder="https://github.com/owner/repository"
+                    spellCheck={false}
+                    className="w-full bg-slate-950/80 border border-slate-800 rounded-xl px-4 py-2.5 text-sm text-white placeholder-slate-500 focus:outline-none focus:border-indigo-500 focus:ring-1 focus:ring-indigo-500 transition-all"
+                  />
+                  <p className="text-xs text-slate-500 mt-1.5">
+                    Branch links such as <span className="font-mono">github.com/owner/repo/tree/develop</span> work too.
+                  </p>
+                </div>
+
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                  <div>
+                    <label className="block text-xs font-semibold text-slate-300 uppercase tracking-wider mb-2">
+                      Branch (Optional)
+                    </label>
+                    <div className="relative">
+                      <GitBranch className="w-4 h-4 text-slate-500 absolute left-3 top-1/2 -translate-y-1/2" />
+                      <input
+                        type="text"
+                        value={githubBranch}
+                        onChange={(e) => setGithubBranch(e.target.value)}
+                        placeholder="Default branch"
+                        spellCheck={false}
+                        className="w-full bg-slate-950/80 border border-slate-800 rounded-xl pl-9 pr-4 py-2.5 text-sm text-white placeholder-slate-500 focus:outline-none focus:border-indigo-500 focus:ring-1 focus:ring-indigo-500 transition-all"
+                      />
+                    </div>
+                  </div>
+                  <div>
+                    <label className="block text-xs font-semibold text-slate-300 uppercase tracking-wider mb-2">
+                      Access Token (Private Repos)
+                    </label>
+                    <div className="relative">
+                      <KeyRound className="w-4 h-4 text-slate-500 absolute left-3 top-1/2 -translate-y-1/2" />
+                      <input
+                        type="password"
+                        autoComplete="off"
+                        value={githubToken}
+                        onChange={(e) => setGithubToken(e.target.value)}
+                        placeholder="Only for private repositories"
+                        className="w-full bg-slate-950/80 border border-slate-800 rounded-xl pl-9 pr-4 py-2.5 text-sm text-white placeholder-slate-500 focus:outline-none focus:border-indigo-500 focus:ring-1 focus:ring-indigo-500 transition-all"
+                      />
+                    </div>
+                  </div>
+                </div>
+
+                <p className="text-xs text-slate-500">
+                  The token needs read access to the repository's contents. It is used only for this download and is
+                  never stored.
+                </p>
+
+                {loading && (
+                  <p className="text-xs text-indigo-300">
+                    Downloading from GitHub and analyzing the codebase. Large repositories can take a little while...
+                  </p>
+                )}
+              </form>
+            )}
 
             {/* Quick Demo Option */}
             <div className="p-4 rounded-xl bg-indigo-950/30 border border-indigo-500/20 flex flex-col sm:flex-row items-start sm:items-center justify-between gap-3">
@@ -399,16 +537,17 @@ export const NewProject: React.FC = () => {
               </button>
 
               <button
-                type="button"
-                onClick={handleUploadZip}
-                disabled={loading || !selectedFile}
+                type={sourceMode === 'github' ? 'submit' : 'button'}
+                form={sourceMode === 'github' ? 'github-import-form' : undefined}
+                onClick={sourceMode === 'zip' ? handleUploadZip : undefined}
+                disabled={loading || (sourceMode === 'zip' ? !selectedFile : !githubUrl.trim())}
                 className="bg-indigo-600 hover:bg-indigo-500 text-white font-semibold py-2.5 px-5 rounded-xl shadow-lg shadow-indigo-600/30 flex items-center gap-2 transition-all disabled:opacity-50"
               >
                 {loading ? (
                   <span className="w-5 h-5 border-2 border-white/30 border-t-white rounded-full animate-spin" />
                 ) : (
                   <>
-                    <span>Upload & Analyze</span>
+                    <span>{sourceMode === 'zip' ? 'Upload & Analyze' : 'Import & Analyze'}</span>
                     <ArrowRight className="w-4 h-4" />
                   </>
                 )}

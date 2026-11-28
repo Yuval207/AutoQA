@@ -24,6 +24,35 @@ import {
   X,
 } from 'lucide-react';
 
+function parseList(raw: string | null | undefined): string[] {
+  if (!raw) return [];
+  let value: unknown;
+  try { value = JSON.parse(raw); } catch { value = raw; } // Older reports also store plain text.
+  const items = Array.isArray(value) ? value : [value];
+  return items.flatMap((item: unknown) => {
+    if (typeof item === 'string') return item.split(/\r?\n/).map(s => s.trim()).filter(Boolean);
+    if (item && typeof item === 'object' && 'url' in item && typeof item.url === 'string') {
+      const method = 'method' in item && typeof item.method === 'string' ? item.method : 'Request';
+      return [`${method} ${item.url} - ${'status' in item && item.status ? `HTTP ${item.status}` : 'no response'}`];
+    }
+    return [];
+  });
+}
+
+function RecordedDiagnostics({ network, consoleLog }: { network: string | null; consoleLog: string | null }) {
+  return <>
+    {([['Network', parseList(network)], ['Browser console', parseList(consoleLog)]] as const).map(([label, lines]) =>
+      lines.length > 0 && <details key={label} className="mt-2 text-left">
+        <summary className="cursor-pointer text-xs text-cyan-300">{label} ({lines.length})</summary>
+        <ul className="mt-1 space-y-1 bg-slate-950 rounded p-2 text-xs font-mono text-slate-200 max-h-48 overflow-auto">
+          {lines.map((line, i) => <li key={i} className="whitespace-pre-wrap break-all">{line}</li>)}
+        </ul>
+      </details>)}
+  </>;
+}
+
+const isDiagnosticsImage = (ref: string) => ref.endsWith('_diagnostics.png');
+
 export const TestRunDetail: React.FC = () => {
   const { runId } = useParams<{ runId: string }>();
 
@@ -52,19 +81,10 @@ export const TestRunDetail: React.FC = () => {
     return cleaned ? [cleaned] : [];
   };
 
-  const parseList = (raw: string | null | undefined): string[] => {
-    if (!raw) return [];
-    try {
-      const parsed = JSON.parse(raw);
-      if (Array.isArray(parsed)) return parsed.map((s) => String(s).trim()).filter(Boolean);
-      if (typeof parsed === 'string') return [parsed.trim()].filter(Boolean);
-    } catch {}
-    return raw.split(/\r?\n/).map((s) => s.trim()).filter(Boolean);
-  };
-
   const stepLabel = (ref: string) => {
-    const m = ref.match(/_step_(\d+)\./);
-    return m ? `Step ${m[1]}` : 'Screenshot';
+    const m = ref.match(/_step_(\d+)(?:_diagnostics)?\./);
+    const kind = isDiagnosticsImage(ref) ? 'Network / console capture' : 'Requested screenshot';
+    return m ? `Step ${m[1]}: ${kind}` : kind;
   };
 
   const openScreenshot = (url: string) => {
@@ -83,7 +103,7 @@ export const TestRunDetail: React.FC = () => {
       // Expand failed executions by default so the user immediately sees the root cause
       const newExpanded: Record<string, boolean> = {};
       data.executions.forEach((ex) => {
-        if (ex.status === 'FAILED' || ex.status === 'RUNNING') {
+        if (ex.status === 'FAILED' || ex.status === 'ERROR' || ex.status === 'RUNNING') {
           newExpanded[ex.id] = true;
         }
       });
@@ -285,9 +305,7 @@ export const TestRunDetail: React.FC = () => {
           <div className="space-y-4">
             {findings.map((bug) => {
               const steps = parseList(bug.reproductionSteps).map((s) => s.replace(/^\d+\.\s*/, ''));
-              const evidence = parseEvidenceRefs(bug.evidenceRefs);
-              const consoleLines = parseList(bug.consoleErrors);
-              const consoleErrorCount = consoleLines.filter((l) => /^\[(error|pageerror)\]/i.test(l)).length;
+              const evidence = parseEvidenceRefs(bug.evidenceRefs).filter(isDiagnosticsImage);
 
               return (
                 <div
@@ -317,12 +335,12 @@ export const TestRunDetail: React.FC = () => {
                         <CheckCircle2 className="w-3.5 h-3.5" /> Expected
                       </div>
                       <p className="font-mono text-slate-200 break-words">
-                        {bug.expectedBehaviour || 'Assertion should pass'}
+                        {bug.expectedBehaviour || 'No expectation was recorded.'}
                       </p>
                     </div>
                     <div className="rounded-lg bg-rose-500/5 border border-rose-500/20 p-3">
                       <div className="flex items-center gap-1.5 text-rose-400 font-semibold mb-1">
-                        <XCircle className="w-3.5 h-3.5" /> Actual
+                        <XCircle className="w-3.5 h-3.5" /> Observed
                       </div>
                       <p className="font-mono text-slate-200 break-words">
                         {bug.actualBehaviour || bug.description}
@@ -359,7 +377,7 @@ export const TestRunDetail: React.FC = () => {
                     {evidence.length > 0 && (
                       <div>
                         <div className="text-[11px] font-semibold text-slate-400 uppercase tracking-wider mb-2">
-                          Screenshot
+                          Recorded diagnostics
                         </div>
                         <div className="flex flex-wrap gap-2">
                           {evidence.map((ref) => (
@@ -394,31 +412,7 @@ export const TestRunDetail: React.FC = () => {
                     </p>
                   )}
 
-                  {/* Console output (collapsed) */}
-                  {consoleLines.length > 0 && (
-                    <details className="mt-4 group">
-                      <summary className="cursor-pointer select-none text-xs text-slate-400 hover:text-slate-200 flex items-center gap-1.5">
-                        <Terminal className="w-3.5 h-3.5" />
-                        <span>
-                          Browser console ({consoleLines.length} {consoleLines.length === 1 ? 'entry' : 'entries'}
-                          {consoleErrorCount > 0 ? `, ${consoleErrorCount} errors` : ''})
-                        </span>
-                      </summary>
-                      <ul className="mt-2 space-y-1 bg-black/40 rounded-lg p-3 border border-slate-800 font-mono text-[11px] max-h-60 overflow-auto">
-                        {consoleLines.map((line, i) => {
-                          const isError = /^\[(error|pageerror)\]/i.test(line);
-                          return (
-                            <li
-                              key={i}
-                              className={`whitespace-pre-wrap break-words ${isError ? 'text-rose-300' : 'text-amber-200/80'}`}
-                            >
-                              {line}
-                            </li>
-                          );
-                        })}
-                      </ul>
-                    </details>
-                  )}
+                  <RecordedDiagnostics network={bug.networkErrors} consoleLog={bug.consoleErrors} />
                 </div>
               );
             })}
@@ -493,7 +487,7 @@ export const TestRunDetail: React.FC = () => {
                   <div className="p-4 sm:p-5 bg-slate-950/70 border-t border-slate-800/80 space-y-4">
                     {ex.steps.length === 0 ? (
                       <div className="text-xs text-slate-500 py-3 text-center">
-                        No steps recorded yet or scenario is pending execution...
+                        {ex.errorMessage || ex.actualResult || 'No steps have been recorded yet.'}
                       </div>
                     ) : (
                       <div className="overflow-x-auto">
@@ -502,15 +496,19 @@ export const TestRunDetail: React.FC = () => {
                             <tr className="border-b border-slate-800 text-[10px] text-slate-500 uppercase tracking-wider">
                               <th className="pb-2 pl-1">#</th>
                               <th className="pb-2">Action</th>
-                              <th className="pb-2">Target</th>
-                              <th className="pb-2">Value</th>
+                              <th className="pb-2">Check and observation</th>
                               <th className="pb-2">Status</th>
                               <th className="pb-2">Duration</th>
                               <th className="pb-2 text-right pr-1">Evidence</th>
                             </tr>
                           </thead>
                           <tbody className="divide-y divide-slate-800/40">
-                            {ex.steps.map((st) => (
+                            {ex.steps.map((st) => {
+                              const image = st.screenshotPath && (isDiagnosticsImage(st.screenshotPath)
+                                || st.actionType === 'SCREENSHOT') ? st.screenshotPath : null;
+                              const observed = ['Action completed successfully', 'Assertion passed'].includes(st.actualValue || '')
+                                ? null : st.actualValue || st.errorMessage;
+                              return (
                               <tr key={st.id} className="hover:bg-slate-900/40">
                                 <td className="py-2.5 pl-1 text-slate-500">{st.stepIndex}</td>
                                 <td className="py-2.5">
@@ -518,31 +516,34 @@ export const TestRunDetail: React.FC = () => {
                                     {st.actionType}
                                   </span>
                                 </td>
-                                <td className="py-2.5 text-slate-300 max-w-xs truncate">
-                                  {st.actionTarget || '-'}
-                                </td>
-                                <td className="py-2.5 text-slate-400 max-w-xs truncate">
-                                  {st.actionValue || '-'}
+                                <td className="py-2.5 pr-3 text-slate-300 max-w-sm break-words">
+                                  <div>{st.expectedValue || st.actionTarget}</div>
+                                  {observed && (
+                                    <div className={`mt-1 ${st.status === 'FAILED' || st.status === 'ERROR' ? 'text-rose-300' : 'text-slate-400'}`}>
+                                      Observed: {observed}
+                                    </div>
+                                  )}
                                 </td>
                                 <td className="py-2.5">
                                   <StatusBadge status={st.status} size="sm" />
                                 </td>
                                 <td className="py-2.5 text-slate-400">{st.durationMs}ms</td>
                                 <td className="py-2.5 text-right pr-1">
-                                  {st.screenshotPath ? (
+                                  {image && (
                                     <button
-                                      onClick={() => openScreenshot(api.getArtifactUrl(run.id, st.screenshotPath!))}
+                                      onClick={() => openScreenshot(api.getArtifactUrl(run.id, image))}
                                       className="inline-flex items-center gap-1 text-indigo-400 hover:text-indigo-300 hover:underline"
                                     >
                                       <Camera className="w-3 h-3" />
-                                      <span>View</span>
+                                      <span>{isDiagnosticsImage(image) ? 'View diagnostics' : 'Requested screenshot'}</span>
                                     </button>
-                                  ) : (
-                                    <span className="text-slate-600">-</span>
                                   )}
+                                  <RecordedDiagnostics network={st.networkErrors} consoleLog={st.consoleLogs} />
+                                  {!image && !st.networkErrors && !st.consoleLogs && <span className="text-slate-600">-</span>}
                                 </td>
                               </tr>
-                            ))}
+                              );
+                            })}
                           </tbody>
                         </table>
                       </div>

@@ -27,6 +27,7 @@ import {
   X,
   Sliders,
   Check,
+  Github,
 } from 'lucide-react';
 
 export const ProjectDetail: React.FC = () => {
@@ -305,6 +306,11 @@ export const ProjectDetail: React.FC = () => {
   }
 
   const approvedCount = scenarios.filter((s) => s.status === 'APPROVED').length;
+  const githubSource =
+    project.repository?.sourceType === 'GITHUB' &&
+    project.repository.originalFilename?.startsWith('https://github.com/')
+      ? project.repository.originalFilename
+      : null;
 
   return (
     <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-8 space-y-6">
@@ -342,6 +348,17 @@ export const ProjectDetail: React.FC = () => {
                 <ShieldCheck className="w-3.5 h-3.5 text-emerald-400" />
                 <span>{approvedCount} / {scenarios.length} Scenarios Approved</span>
               </span>
+              {githubSource && (
+                <a
+                  href={githubSource}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-slate-950/60 border border-slate-800 hover:border-indigo-500/50 hover:text-white transition-colors"
+                >
+                  <Github className="w-3.5 h-3.5 text-slate-300" />
+                  <span>{githubSource.replace('https://github.com/', '').replace('/tree/', ' @ ')}</span>
+                </a>
+              )}
             </div>
           </div>
 
@@ -457,7 +474,7 @@ export const ProjectDetail: React.FC = () => {
               <FileText className="w-10 h-10 text-slate-600 mx-auto mb-3" />
               <h3 className="text-base font-bold text-white">No Test Scenarios Yet</h3>
               <p className="text-slate-400 text-xs max-w-md mx-auto mt-1 mb-4">
-                Auto-detect test scenarios directly from your codebase or upload a custom feature specification markdown.
+                Auto-detect looks for concrete routes and checks in your code. If none are found, add a feature specification with the expected behavior and any required test data.
               </p>
               <div className="flex items-center justify-center gap-3">
                 <button
@@ -505,6 +522,7 @@ export const ProjectDetail: React.FC = () => {
                           <h3 className="text-sm font-bold text-white">{scenario.name}</h3>
                           <StatusBadge status={scenario.status} size="sm" />
                         </div>
+                        {scenario.description && <p className="mt-1 text-xs text-slate-400 break-words">{scenario.description}</p>}
                         <div className="flex items-center gap-2 text-[11px] text-slate-400 mt-1">
                           <span className="font-semibold text-indigo-300">
                             Feature: {scenario.featureName || 'General'}

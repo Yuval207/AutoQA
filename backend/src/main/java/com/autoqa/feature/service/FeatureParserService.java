@@ -47,6 +47,11 @@ public class FeatureParserService {
 
     @Transactional
     public FeatureSpecification parseAndStore(UUID projectId, UUID userId, String content, String filename) {
+        return parseAndStore(projectId, userId, content, filename, false);
+    }
+
+    @Transactional
+    public FeatureSpecification parseAndStore(UUID projectId, UUID userId, String content, String filename, boolean inferred) {
         Project project = projectRepository.findByIdAndUserId(projectId, userId)
                 .orElseThrow(() -> new ResourceNotFoundException("Project not found: " + projectId));
 
@@ -61,7 +66,7 @@ public class FeatureParserService {
 
         try {
             // Parse markdown into structured features
-            List<ParsedFeature> parsedFeatures = parseMarkdown(content);
+            List<ParsedFeature> parsedFeatures = parseMarkdown(content, inferred);
 
             ArrayNode parsedJson = mapper.createArrayNode();
             for (ParsedFeature pf : parsedFeatures) {
@@ -93,7 +98,7 @@ public class FeatureParserService {
                     scenario.setScenarioType(inferScenarioType(ps));
                     scenario.setPriority(inferPriority(ps));
                     scenario.setConfidence(ps.expectedOutcomes.isEmpty() ? "LOW" : "HIGH");
-                    scenario.setSource("PARSED");
+                    scenario.setSource(inferred ? "AUTO_DETECTED" : "PARSED");
                     scenario.setStatus("PENDING");
 
                     // Convert actions
@@ -109,7 +114,7 @@ public class FeatureParserService {
                     for (String expected : ps.expectedOutcomes) {
                         ObjectNode outcomeNode = mapper.createObjectNode();
                         outcomeNode.put("description", expected);
-                        outcomeNode.put("source", "USER_SPECIFIED");
+                        outcomeNode.put("source", inferred ? "AUTO_DETECTED" : "USER_SPECIFIED");
                         outcomesJson.add(outcomeNode);
                     }
                     scenario.setExpectedOutcomes(mapper.writeValueAsString(outcomesJson));
@@ -139,7 +144,7 @@ public class FeatureParserService {
     /**
      * Parses markdown feature specification into structured features and scenarios.
      */
-    private List<ParsedFeature> parseMarkdown(String content) {
+    private List<ParsedFeature> parseMarkdown(String content, boolean inferred) {
         List<ParsedFeature> features = new ArrayList<>();
         String[] lines = content.split("\n");
 
@@ -194,6 +199,8 @@ public class FeatureParserService {
                     if (item.toLowerCase().startsWith("expected:")) {
                         String expected = item.substring("expected:".length()).trim();
                         currentScenario.expectedOutcomes.add(expected);
+                    } else if (inferred && item.startsWith("Source: ")) {
+                        currentScenario.description = "Detected in " + item.substring("Source: ".length());
                     } else {
                         currentScenario.actions.add(item);
                     }
@@ -226,6 +233,8 @@ public class FeatureParserService {
             node.put("type", "API_REQUEST");
             node.put("value", apiMatcher.group(1).toUpperCase());
             node.put("target", apiMatcher.group(2));
+        } else if (lower.matches("(?:take (?:a )?)?screenshot")) {
+            node.put("type", "SCREENSHOT");
         } else if (lower.startsWith("open ") || lower.startsWith("navigate to ") || lower.startsWith("go to ")) {
             node.put("type", "NAVIGATE");
             String target = actionText.replaceFirst("(?i)(open|navigate to|go to)\\s+", "").trim();

@@ -86,6 +86,12 @@ export interface CreateProjectRequest {
   description?: string;
 }
 
+export interface ImportGitHubRequest {
+  url: string;
+  branch?: string;
+  accessToken?: string;
+}
+
 export interface UpdateEnvironmentRequest {
   installCommand?: string;
   startupCommand?: string;

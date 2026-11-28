@@ -16,8 +16,9 @@ import {
   reportBugFinding,
   finalizeRun,
 } from './api-client.js';
-import { WorkerJob, TestCase, TestAction, StepResult, ExecutionResult, BugFinding } from './types.js';
+import { WorkerJob } from './types.js';
 import { ActionExecutor } from './actions/executor.js';
+import { executeScenario } from './actions/scenario.js';
 
 // Setup file logging to logs/worker.log
 const logsDir = [
@@ -665,9 +666,6 @@ async function processJob(job: WorkerJob): Promise<void> {
       if (isShuttingDown) break;
 
       console.log(`[Worker] Executing test case: ${testCase.scenarioName} (${testCase.featureName})`);
-      const executionStartTime = new Date().toISOString();
-      const testStartTime = Date.now();
-
       const context = await browser.newContext({
         viewport: { width: 1280, height: 720 },
         userAgent: 'AutoQA-Automated-Test-Worker/1.0',
@@ -675,135 +673,10 @@ async function processJob(job: WorkerJob): Promise<void> {
       const page = await context.newPage();
 
       const executor = new ActionExecutor(page, appUrl, job.artifactsPath, job.runId, apiBaseUrl);
-      const stepResults: StepResult[] = [];
-      let testPassed = true;
-      let failureErrorMessage: string | null = null;
-      let failedAction: TestAction | null = null;
-      let failedStepIndex = -1;
-
-      // Parse actions
-      let actions: TestAction[] = [];
-      try {
-        actions = JSON.parse(testCase.actions);
-      } catch {
-        actions = [];
-      }
-
-      // Older generated plans encode backend endpoints as browser navigation; run them as real HTTP calls
-      let expectedOutcomesJson = testCase.expectedOutcomes;
-      const endpointMatch = testCase.scenarioName.match(/^Verify (GET|POST|PUT|PATCH|DELETE) (\S+) endpoint$/i);
-      if (endpointMatch && !actions.some((a) => a.type === 'API_REQUEST')) {
-        actions = [{ type: 'API_REQUEST', value: endpointMatch[1].toUpperCase(), target: endpointMatch[2] }];
-        expectedOutcomesJson = JSON.stringify([{ description: 'status < 500', source: 'AI_INFERRED' }]);
-      }
-
-      // Execute steps
-      for (let i = 0; i < actions.length; i++) {
-        const action = actions[i];
-        console.log(`[Worker] Step ${i + 1}/${actions.length}: ${action.type} -> ${action.target || ''} ${action.value || ''}`);
-
-        const stepResult = await executor.executeAction(action, i + 1, testCase.executionId);
-        stepResults.push(stepResult);
-
-        if (stepResult.status === 'FAILED' || stepResult.status === 'ERROR') {
-          testPassed = false;
-          failureErrorMessage = stepResult.errorMessage;
-          failedAction = action;
-          failedStepIndex = i + 1;
-          console.warn(`[Worker] Step ${i + 1} failed: ${stepResult.errorMessage}`);
-          break; // Stop remaining steps in this scenario
-        }
-      }
-
-      // Execute assertions if all action steps succeeded
-      if (testPassed && expectedOutcomesJson) {
-        let expectedOutcomes: Array<{ description: string; source: string }> = [];
-        try {
-          expectedOutcomes = JSON.parse(expectedOutcomesJson);
-        } catch {
-          expectedOutcomes = [];
-        }
-
-        if (expectedOutcomes.length > 0) {
-          console.log(`[Worker] Running ${expectedOutcomes.length} assertion(s) for ${testCase.scenarioName}...`);
-          const assertionResults = await executor.executeAssertions(
-            expectedOutcomes,
-            actions.length + 1,
-            testCase.executionId
-          );
-          stepResults.push(...assertionResults);
-
-          for (let k = 0; k < assertionResults.length; k++) {
-            const ar = assertionResults[k];
-            if (ar.status === "FAILED" || ar.status === "ERROR") {
-              testPassed = false;
-              failureErrorMessage = ar.errorMessage || "Expected outcome assertion failed";
-              failedAction = {
-                type: "ASSERT_TEXT",
-                target: ar.actionTarget || undefined,
-                value: ar.expectedValue || undefined,
-                description: `Verify expected outcome: ${ar.expectedValue || ar.actionTarget || ""}`
-              };
-              failedStepIndex = actions.length + 1 + k;
-              console.warn(`[Worker] Assertion ${k + 1} failed: ${ar.errorMessage}`);
-              break;
-            }
-          }
-        }
-      }
-
-      const executionEndTime = new Date().toISOString();
-      const totalDuration = Date.now() - testStartTime;
-
-      const result: ExecutionResult = {
-        status: testPassed ? 'PASSED' : 'FAILED',
-        startedAt: executionStartTime,
-        completedAt: executionEndTime,
-        durationMs: totalDuration,
-        errorMessage: failureErrorMessage,
-        actualResult: testPassed ? 'All scenario steps completed and verified successfully' : failureErrorMessage,
-        steps: stepResults,
-      };
-
+      const { result, finding } = await executeScenario(executor, testCase);
+      if (result.errorMessage) console.warn(`[Worker] ${testCase.scenarioName}: ${result.errorMessage}`);
       await reportExecutionResult(testCase.executionId, result);
-
-      // If test failed, file a BugFinding
-      if (!testPassed && failedAction) {
-        const consoleLogs = executor.getConsoleLogs();
-        const networkErrors = executor.getNetworkErrors();
-
-        const isApi = failedAction.type === 'API_REQUEST';
-        const failedStep = stepResults.find((s) => s.stepIndex === failedStepIndex);
-        const bugFinding: BugFinding = {
-          executionId: testCase.executionId,
-          title: isApi
-            ? `${failedAction.value} ${failedAction.target} returned a server error`
-            : `Failure in ${testCase.scenarioName}: ${failedAction.type} failed`,
-          description: failureErrorMessage || `Step ${failedStepIndex} (${failedAction.type}) failed during execution`,
-          severity: failedAction.type === 'NAVIGATE' ? 'CRITICAL' : 'HIGH',
-          category: isApi ? 'API_ERROR' : failedAction.type.startsWith('ASSERT') ? 'FUNCTIONAL_REGRESSION' : 'UI_INTERACTION',
-          featureName: testCase.featureName,
-          scenarioName: testCase.scenarioName,
-          failedStep: `Step ${failedStepIndex}: ${failedAction.type} on "${failedAction.target || ''}"`,
-          expectedBehaviour: failedStep?.expectedValue || failedAction.value || failedAction.description || 'Action should succeed and assertions should pass',
-          actualBehaviour: failedStep?.actualValue || failureErrorMessage || 'Step failed or timed out',
-          reproductionSteps: actions
-            .slice(0, failedStepIndex)
-            .map((a, idx) =>
-              a.type === 'API_REQUEST'
-                ? `${idx + 1}. ${a.value} ${apiBaseUrl}${a.target}`
-                : `${idx + 1}. ${a.type} ${a.target || ''} ${a.value ? `"${a.value}"` : ''}`.trim()
-            )
-            .join('\n'),
-          evidenceRefs: `${testCase.executionId}_step_${failedStepIndex}.png`,
-          consoleErrors: !isApi && consoleLogs.length > 0 ? JSON.stringify(consoleLogs) : null,
-          networkErrors: networkErrors.length > 0 ? JSON.stringify(networkErrors) : null,
-          rootCauseHypothesis: await executor.diagnoseFailure(failureErrorMessage),
-          groupKey: `${testCase.featureName}:${failedAction.type}:${failedAction.target || ''}`,
-        };
-
-        await reportBugFinding(job.runId, bugFinding);
-      }
+      if (finding) await reportBugFinding(job.runId, finding);
 
       await context.close().catch(() => {});
     }

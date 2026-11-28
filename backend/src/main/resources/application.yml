@@ -21,6 +21,9 @@ spring:
       idle-timeout: 600000
       keepalive-time: 60000
       connection-timeout: 20000
+      data-source-properties:
+        # Lets PgJDBC send a batch of INSERTs as one multi-row statement
+        reWriteBatchedInserts: true
 
   jpa:
     hibernate:
@@ -30,6 +33,11 @@ spring:
       hibernate:
         dialect: org.hibernate.dialect.PostgreSQLDialect
         format_sql: true
+        # Batch writes: the DB is remote, so every statement is a full network round trip
+        jdbc:
+          batch_size: 50
+        order_inserts: true
+        order_updates: true
 
   flyway:
     enabled: true

@@ -107,6 +107,12 @@ public class TestRunService {
             }
         }
 
+        if (approvedScenarios.stream().anyMatch(s -> "PARSED".equals(s.getSource())
+                && "auto-detected-features.md".equals(s.getFeature().getSpecification().getFilename()))) {
+            throw new BadRequestException("This automatically generated plan predates route verification. "
+                    + "Choose Auto-Detect from Codebase in the Test Plan, review the new checks, then start a run.");
+        }
+
         EnvironmentConfiguration envConfig = envConfigRepository.findByProjectId(projectId)
                 .orElseThrow(() -> new BadRequestException("No environment configuration found. Configure startup settings."));
 

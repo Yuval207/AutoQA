@@ -2,6 +2,7 @@ import {
   AuthResponse,
   Project,
   CreateProjectRequest,
+  ImportGitHubRequest,
   UpdateEnvironmentRequest,
   FeatureSpecification,
   Feature,
@@ -138,6 +139,16 @@ export async function uploadRepository(projectId: string, file: File): Promise<P
   return await apiFetch<Project>(`/api/projects/${projectId}/repository`, {
     method: 'POST',
     body: formData,
+  });
+}
+
+export async function importGitHubRepository(
+  projectId: string,
+  data: ImportGitHubRequest
+): Promise<Project> {
+  return await apiFetch<Project>(`/api/projects/${projectId}/repository/github`, {
+    method: 'POST',
+    body: JSON.stringify(data),
   });
 }
 

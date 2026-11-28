@@ -53,6 +53,14 @@ public class ProjectController {
         return ResponseEntity.ok(projectService.uploadRepository(projectId, user.getId(), file));
     }
 
+    @PostMapping("/{projectId}/repository/github")
+    public ResponseEntity<ProjectResponse> importGitHubRepository(
+            @PathVariable UUID projectId,
+            @Valid @RequestBody ImportGitHubRequest request,
+            @AuthenticationPrincipal User user) throws IOException {
+        return ResponseEntity.ok(projectService.importFromGitHub(projectId, user.getId(), request));
+    }
+
     @PutMapping("/{projectId}/environment")
     public ResponseEntity<ProjectResponse> updateEnvironment(
             @PathVariable UUID projectId,
