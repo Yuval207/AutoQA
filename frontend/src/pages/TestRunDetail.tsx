@@ -52,6 +52,7 @@ function RecordedDiagnostics({ network, consoleLog }: { network: string | null; 
 }
 
 const isDiagnosticsImage = (ref: string) => ref.endsWith('_diagnostics.png');
+const isFailureImage = (ref: string) => ref.includes('_failure.');
 
 export const TestRunDetail: React.FC = () => {
   const { runId } = useParams<{ runId: string }>();
@@ -82,8 +83,12 @@ export const TestRunDetail: React.FC = () => {
   };
 
   const stepLabel = (ref: string) => {
-    const m = ref.match(/_step_(\d+)(?:_diagnostics)?\./);
-    const kind = isDiagnosticsImage(ref) ? 'Network / console capture' : 'Requested screenshot';
+    const m = ref.match(/_step_(\d+)(?:_(?:diagnostics|failure))?\./);
+    const kind = isDiagnosticsImage(ref)
+      ? 'Network / console capture'
+      : isFailureImage(ref)
+      ? 'Frontend failure screenshot'
+      : 'Requested screenshot';
     return m ? `Step ${m[1]}: ${kind}` : kind;
   };
 
@@ -305,7 +310,8 @@ export const TestRunDetail: React.FC = () => {
           <div className="space-y-4">
             {findings.map((bug) => {
               const steps = parseList(bug.reproductionSteps).map((s) => s.replace(/^\d+\.\s*/, ''));
-              const evidence = parseEvidenceRefs(bug.evidenceRefs).filter(isDiagnosticsImage);
+              const evidence = parseEvidenceRefs(bug.evidenceRefs);
+              const onlyDiagnostics = evidence.length > 0 && evidence.every(isDiagnosticsImage);
 
               return (
                 <div
@@ -377,7 +383,7 @@ export const TestRunDetail: React.FC = () => {
                     {evidence.length > 0 && (
                       <div>
                         <div className="text-[11px] font-semibold text-slate-400 uppercase tracking-wider mb-2">
-                          Recorded diagnostics
+                          {onlyDiagnostics ? 'Recorded diagnostics' : 'Screenshot evidence'}
                         </div>
                         <div className="flex flex-wrap gap-2">
                           {evidence.map((ref) => (
@@ -391,7 +397,7 @@ export const TestRunDetail: React.FC = () => {
                                 src={api.getArtifactUrl(run.id, ref)}
                                 alt={stepLabel(ref)}
                                 loading="lazy"
-                                className="w-full h-full object-cover object-top"
+                                className={`w-full h-full object-cover ${isFailureImage(ref) ? 'object-center' : 'object-top'}`}
                                 onError={(e) => (e.currentTarget.style.visibility = 'hidden')}
                               />
                               <div className="absolute inset-x-0 bottom-0 px-2 py-1 bg-black/70 text-[10px] text-slate-200 flex items-center justify-between">
@@ -504,8 +510,7 @@ export const TestRunDetail: React.FC = () => {
                           </thead>
                           <tbody className="divide-y divide-slate-800/40">
                             {ex.steps.map((st) => {
-                              const image = st.screenshotPath && (isDiagnosticsImage(st.screenshotPath)
-                                || st.actionType === 'SCREENSHOT') ? st.screenshotPath : null;
+                              const image = st.screenshotPath || null;
                               const observed = ['Action completed successfully', 'Assertion passed'].includes(st.actualValue || '')
                                 ? null : st.actualValue || st.errorMessage;
                               return (
@@ -535,7 +540,13 @@ export const TestRunDetail: React.FC = () => {
                                       className="inline-flex items-center gap-1 text-indigo-400 hover:text-indigo-300 hover:underline"
                                     >
                                       <Camera className="w-3 h-3" />
-                                      <span>{isDiagnosticsImage(image) ? 'View diagnostics' : 'Requested screenshot'}</span>
+                                      <span>
+                                        {isDiagnosticsImage(image)
+                                          ? 'View diagnostics'
+                                          : isFailureImage(image)
+                                          ? 'Failure screenshot'
+                                          : 'Requested screenshot'}
+                                      </span>
                                     </button>
                                   )}
                                   <RecordedDiagnostics network={st.networkErrors} consoleLog={st.consoleLogs} />

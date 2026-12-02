@@ -59,6 +59,8 @@ export class ActionExecutor {
   private requests = new WeakSet<Request>();
   private network: string[] = [];
   private api: { request: string; status: number; contentType: string; body: string } | null = null;
+  private lastTarget: string | null = null;
+  private lastActionY: number | null = null;
   private readonly screenshotDir: string;
 
   constructor(private readonly page: Page, private readonly baseUrl: string, artifactsDir: string, runId: string,
@@ -103,6 +105,8 @@ export class ActionExecutor {
     try {
       switch (action.type) {
         case 'NAVIGATE': {
+          this.lastTarget = null;
+          this.lastActionY = null;
           const url = this.resolveUrl(target || '/');
           expected = `Open ${displayUrl(url)}`;
           const res = await this.page.goto(url, { waitUntil: 'domcontentloaded', timeout: 30000 });
@@ -119,6 +123,7 @@ export class ActionExecutor {
           const verbs = { CLICK: 'Click', SUBMIT: 'Submit', FILL: 'Fill', SELECT: 'Select an option in', CHECK: 'Check', UNCHECK: 'Uncheck' };
           expected = `${verbs[action.type]} "${target}" on ${here()}`;
           if (!target) return record('ERROR', 'The test plan does not name a target for this action.');
+          this.lastTarget = target;
           const locator = action.type === 'SUBMIT' && /form/i.test(target)
             ? this.page.locator('button[type="submit"], input[type="submit"]').first()
             : this.resolveLocator(target, !['CLICK', 'SUBMIT'].includes(action.type));
@@ -132,6 +137,12 @@ export class ActionExecutor {
             case 'SELECT': await locator.selectOption(action.value || '', options); break;
             case 'CHECK': await locator.check(options); break;
             case 'UNCHECK': await locator.uncheck(options); break;
+          }
+          if ((await locator.count().catch(() => 0)) > 0) {
+            this.lastActionY = await locator.evaluate((el) => {
+              const r = el.getBoundingClientRect();
+              return r.top + window.scrollY + r.height / 2;
+            }).catch(() => null);
           }
           return record('PASSED', `Completed: ${expected}.`);
         }
@@ -157,12 +168,16 @@ export class ActionExecutor {
             return record('PASSED', observed, name);
           }
           expected = `Capture the current view of ${here()}`;
-          const name = `${executionId}_step_${stepIndex}.png`;
-          await mkdir(this.screenshotDir, { recursive: true });
-          await this.page.screenshot({ path: path.join(this.screenshotDir, name), fullPage: true });
+          if (!(await this.hasRenderablePage())) {
+            return record('ERROR', 'No rendered frontend view was open to capture.');
+          }
+          const name = await this.captureFrontendScreenshot(`${executionId}_step_${stepIndex}.png`, this.lastTarget, true);
+          if (!name) return record('ERROR', 'The requested screenshot could not be saved.');
           return record('PASSED', `Captured ${here()} as requested by the test.`, name);
         }
         case 'API_REQUEST': {
+          this.lastTarget = null;
+          this.lastActionY = null;
           const method = (action.value || 'GET').toUpperCase();
           const url = `${this.apiBaseUrl.replace(/\/+$/, '')}/${target.replace(/^\/+/, '')}`;
           const request = `${method} ${displayUrl(url)}`;
@@ -319,8 +334,17 @@ export class ActionExecutor {
     const consoleLines = [...this.consoleLogs];
     const network = [...this.network];
     const failed = status === 'FAILED' || status === 'ERROR';
-    if (failed && (network.length || consoleLines.length)) {
-      screenshotPath = await this.captureDiagnostics(`${executionId}_step_${stepIndex}_diagnostics.png`, stepIndex, expected, observed, network, consoleLines);
+    if (failed && !screenshotPath) {
+      if (!this.api && (await this.hasVisibleFrontendContent())) {
+        // Prefer the actual frontend view (scrolled to any visible error) over synthetic diagnostics cards.
+        screenshotPath = await this.captureFrontendScreenshot(
+          `${executionId}_step_${stepIndex}_failure.png`,
+          action.target || this.lastTarget,
+          false
+        );
+      } else if (network.length || consoleLines.length) {
+        screenshotPath = await this.captureDiagnostics(`${executionId}_step_${stepIndex}_diagnostics.png`, stepIndex, expected, observed, network, consoleLines);
+      }
     }
     return {
       stepIndex, actionType: action.type, actionTarget: action.target || action.description || null,
@@ -329,6 +353,143 @@ export class ActionExecutor {
       consoleLogs: consoleLines.length ? JSON.stringify(consoleLines) : null,
       networkErrors: network.length ? JSON.stringify(network) : null, durationMs: Date.now() - start,
     };
+  }
+
+  private hasFrontendPage(): boolean {
+    return !this.page.isClosed() && /^https?:/i.test(this.page.url());
+  }
+
+  private async hasRenderablePage(): Promise<boolean> {
+    if (this.page.isClosed() || this.page.url().startsWith('chrome-error://')) return false;
+    if (this.hasFrontendPage()) return true;
+    return this.hasVisibleDomContent();
+  }
+
+  private async hasVisibleFrontendContent(): Promise<boolean> {
+    return this.hasFrontendPage() && (await this.hasVisibleDomContent());
+  }
+
+  private async hasVisibleDomContent(): Promise<boolean> {
+    try {
+      return await this.page.evaluate(() => {
+        if (!document.body) return false;
+        if (document.body.innerText && document.body.innerText.trim().length > 0) return true;
+        return Boolean(document.querySelector('input, textarea, select, button, img, svg, canvas, video, iframe'));
+      });
+    } catch {
+      return false;
+    }
+  }
+
+  private async scrollToVisibleError(): Promise<boolean> {
+    try {
+      return await this.page.evaluate((preferredY: number | null) => {
+        const isVisible = (el: Element): boolean => {
+          const style = window.getComputedStyle(el);
+          if (style.display === 'none' || style.visibility === 'hidden' || parseFloat(style.opacity) === 0) return false;
+          if (el.closest('[hidden], [aria-hidden="true"]')) return false;
+          const rect = el.getBoundingClientRect();
+          return rect.width >= 4 && rect.height >= 4;
+        };
+
+        const selector = [
+          '[role="alert"]',
+          '[aria-live="assertive"]',
+          '[aria-invalid="true"]',
+          '[data-error]',
+          '[data-testid*="error" i]',
+          '.alert-danger',
+          '.alert-error',
+          '.error-message',
+          '.error-banner',
+          '.toast-error',
+          '[class*="error" i]',
+          '[class*="danger" i]',
+          '[class*="alert" i]',
+          '[id*="error" i]',
+          '[id*="alert" i]',
+          'h1', 'h2', 'h3', 'h4', 'p', 'div', 'span', 'li', 'pre', 'code',
+        ].join(', ');
+
+        const scored: Array<{ el: Element; score: number }> = [];
+        for (const el of document.querySelectorAll(selector)) {
+          if (!isVisible(el)) continue;
+          const rect = el.getBoundingClientRect();
+          if (rect.height > window.innerHeight * 0.65 && el.tagName !== 'PRE') continue;
+
+          const text = ((el as HTMLElement).innerText ?? el.textContent ?? '').replace(/\s+/g, ' ').trim();
+          const hasAlertRole = el.matches('[role="alert"], [aria-live="assertive"], [aria-invalid="true"], [data-error]');
+          if (!text && !hasAlertRole) continue;
+          if (text.length > 500 && el.tagName !== 'PRE') continue;
+
+          const cls = typeof (el as HTMLElement).className === 'string' ? (el as HTMLElement).className : '';
+          const idAndTestId = `${el.id || ''} ${el.getAttribute('data-testid') || ''}`;
+          const isExplicitErrorClass = el.matches('.alert-danger, .alert-error, .error-message, .error-banner, .toast-error');
+          const hasErrorClass = isExplicitErrorClass
+            || /(?:^|[\s_-])(alert-danger|alert-error|error|danger|invalid)(?:$|[\s_-])/i.test(cls)
+            || /(error|alert)/i.test(idAndTestId);
+          const hasErrorText = /\b(error|failed|failure|exception|invalid|not found|unauthorized|forbidden|something went wrong|unable to|overflow|crash|timed out|unavailable|denied|cannot)\b/i.test(text);
+          const isInteractive = ['BUTTON', 'A', 'INPUT', 'SELECT', 'TEXTAREA', 'LABEL'].includes(el.tagName);
+
+          if (!hasAlertRole && !isExplicitErrorClass && (!hasErrorText || isInteractive)) continue;
+
+          let score = 0;
+          if (hasAlertRole) score += 6;
+          if (isExplicitErrorClass) score += 5;
+          else if (hasErrorClass) score += 3;
+          if (hasErrorText) score += 4;
+          score -= Math.min(2, rect.height / 400);
+
+          if (preferredY !== null) {
+            const docY = rect.top + window.scrollY + rect.height / 2;
+            score += Math.max(0, 2 - Math.abs(docY - preferredY) / 400);
+          }
+
+          scored.push({ el, score });
+        }
+
+        if (scored.length === 0) return false;
+
+        // Keep the innermost matching elements when an outer wrapper also matched.
+        const leafMatches = scored.filter(item => !scored.some(other => other !== item && item.el.contains(other.el)));
+        const pool = leafMatches.length > 0 ? leafMatches : scored;
+        pool.sort((a, b) => b.score - a.score);
+        pool[0].el.scrollIntoView({ block: 'center', inline: 'nearest', behavior: 'auto' });
+        return true;
+      }, this.lastActionY);
+    } catch {
+      return false;
+    }
+  }
+
+  private async captureFrontendScreenshot(name: string, focusTarget: string | null, fullPage: boolean): Promise<string | null> {
+    try {
+      const scrolledToError = await this.scrollToVisibleError();
+      if (!scrolledToError) {
+        for (const candidate of [focusTarget, this.lastTarget]) {
+          if (!candidate) continue;
+          const loc = this.resolveLocator(candidate).and(this.page.locator(':visible')).first();
+          const count = await loc.count().catch(() => 0);
+          if (count > 0) {
+            await loc.evaluate((el) => {
+              el.scrollIntoView({ block: 'center', inline: 'nearest', behavior: 'auto' });
+            }).catch(() => {});
+            break;
+          }
+        }
+      }
+      await this.page.evaluate(() => new Promise<void>(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve())))).catch(() => {});
+      await mkdir(this.screenshotDir, { recursive: true });
+      await this.page.screenshot({
+        path: path.join(this.screenshotDir, name),
+        fullPage: fullPage && !scrolledToError,
+        timeout: 5000,
+      });
+      return name;
+    } catch (error) {
+      console.warn('Could not capture frontend screenshot; recorded step details are still preserved:', describeError(error));
+      return null;
+    }
   }
 
   private async captureDiagnostics(name: string, step: number, expected: string, observed: string, network: string[], consoleLines: string[]): Promise<string | null> {
