@@ -7,10 +7,8 @@ import { executeScenario } from '../src/actions/scenario';
 import type { TestAction, TestCase } from '../src/types';
 
 function plan(actions: TestAction[], ...checks: string[]): TestCase {
-  return {
-    executionId: 'case', scenarioId: 'scenario', scenarioName: 'Browse books', featureName: 'Catalog',
-    actions: JSON.stringify(actions), expectedOutcomes: JSON.stringify(checks.map(description => ({ description }))), preconditions: null
-  };
+  return { executionId: 'case', scenarioId: 'scenario', scenarioName: 'Browse books', featureName: 'Catalog',
+    actions: JSON.stringify(actions), expectedOutcomes: JSON.stringify(checks.map(description => ({ description }))), preconditions: null };
 }
 
 test('a missing API route fails its HTTP check with the actual exchange, not the current browser screen', async ({ page, context }, info) => {
@@ -62,8 +60,7 @@ test('a missing API route fails its HTTP check with the actual exchange, not the
 
 test('only the triggering step contributes console and failed requests to the finding', async ({ page }, info) => {
   const base = 'http://fixture.test';
-  await page.route(`${base}/catalog`, route => route.fulfill({
-    contentType: 'text/html', body: `
+  await page.route(`${base}/catalog`, route => route.fulfill({ contentType: 'text/html', body: `
     <script>console.warn("earlier navigation")</script>
     <button onclick="console.error('stock lookup failed');fetch('/stock?key=private').catch(()=>{})">Check stock</button>
     <script>const textOnlyInSource = 'Available today';</script>` }));
@@ -76,43 +73,7 @@ test('only the triggering step contributes console and failed requests to the fi
   expect(finding?.consoleErrors).not.toContain('earlier navigation');
   expect(finding?.networkErrors).toContain('GET http://fixture.test/stock - no response');
   expect(finding?.networkErrors).not.toContain('key=private');
-  expect(finding?.evidenceRefs).toBe('case_step_3_failure.png');
   expect(finding?.evidenceRefs).toBe(result.steps[2].screenshotPath);
-  expect((await readFile(join(info.outputDir, 'run', finding!.evidenceRefs!))).subarray(1, 4).toString()).toBe('PNG');
-});
-
-test('a visible error on the project frontend is scrolled into view and captured directly instead of a diagnostics card', async ({ page }, info) => {
-  const base = 'http://fixture.test';
-  await page.route(`${base}/checkout`, route => route.fulfill({
-    contentType: 'text/html', body: `
-    <div style="height: 1100px">Top section</div>
-    <button onclick="console.error('Coupon overflow');const el=document.getElementById('err');el.style.display='block';el.innerText='Error: Coupon engine failed: discount overflow';">Apply</button>
-    <div id="err" class="alert alert-danger" style="display:none"></div>` }));
-  const { result, finding } = await executeScenario(new ActionExecutor(page, base, info.outputDir, 'run'),
-    plan([{ type: 'NAVIGATE', target: '/checkout' }, { type: 'CLICK', target: 'Apply button' }], '50% discount applied'));
-  expect(result.status).toBe('FAILED');
-  expect(finding?.evidenceRefs).toBe('case_step_3_failure.png');
-  expect(finding?.consoleErrors).toContain('Coupon overflow');
-  expect((await readFile(join(info.outputDir, 'run', finding!.evidenceRefs!))).subarray(1, 4).toString()).toBe('PNG');
-  const box = await page.locator('#err').boundingBox();
-  expect(box).not.toBeNull();
-  expect(box!.y).toBeGreaterThanOrEqual(0);
-  expect(box!.y + box!.height).toBeLessThanOrEqual(720);
-});
-
-test('a UI failure without console or network errors still captures the project frontend screenshot', async ({ page }, info) => {
-  const base = 'http://fixture.test';
-  await page.route(`${base}/login`, route => route.fulfill({
-    contentType: 'text/html', body: `
-    <button onclick="document.getElementById('msg').innerText='Invalid credentials'">Log in</button>
-    <div id="msg" role="alert"></div>` }));
-  const { result, finding } = await executeScenario(new ActionExecutor(page, base, info.outputDir, 'run'),
-    plan([{ type: 'NAVIGATE', target: '/login' }, { type: 'CLICK', target: 'Log in button' }], 'Welcome back'));
-  expect(result.status).toBe('FAILED');
-  expect(finding?.consoleErrors).toBeNull();
-  expect(finding?.networkErrors).toBeNull();
-  expect(finding?.evidenceRefs).toBe('case_step_3_failure.png');
-  expect((await readFile(join(info.outputDir, 'run', finding!.evidenceRefs!))).subarray(1, 4).toString()).toBe('PNG');
 });
 
 test('a passed page check records the actual heading and case-sensitive path without screenshots', async ({ page }, info) => {

@@ -105,6 +105,57 @@ class SourceScenarioDetectorTest {
         assertThat(json.readTree(scenario.getExpectedOutcomes()).get(0).get("description").asText()).isEqualTo("HTTP 2xx");
     }
 
+    @Test
+    void detectsNextJsAppRouterViewsAndSpringGetEndpointsConservatively() throws IOException {
+        write("frontend/package.json", "{\"dependencies\":{\"next\":\"16.0.0\"}}");
+        write("frontend/src/app/page.tsx", """
+                export default function Home() {
+                  return (<div><h1><Lock className="w-5 h-5" />Security Overview</h1></div>);
+                }
+                """);
+        write("frontend/src/app/findings/page.tsx", """
+                const Badge = () => <span>Open</span>;
+                export default function Findings() {
+                  return (
+                    <div>
+                      {toast && <div>Saved</div>}
+                      <h1>Ecosystem & Integrations</h1>
+                    </div>
+                  );
+                }
+                """);
+        write("frontend/src/app/findings/[id]/page.tsx", """
+                export default function FindingDetail() { return (<main><h1>Finding Detail</h1></main>); }
+                """);
+        write("backend/src/main/java/com/app/ProjectController.java", """
+                @RestController
+                @RequestMapping("/api/v1/projects")
+                public class ProjectController {
+                    @GetMapping
+                    public ResponseEntity<List<String>> list(Pageable pageable) { return null; }
+                    @GetMapping("/{id}")
+                    public String get(@PathVariable String id) { return id; }
+                    @GetMapping("/search")
+                    public List<String> search(@RequestParam String q) { return List.of(); }
+                }
+                """);
+        write("demo-vulnerable-app/src/main/java/com/vuln/AdminController.java", """
+                @RestController
+                @RequestMapping("/api/admin")
+                public class AdminController {
+                    @GetMapping("/config")
+                    public Map<String, String> config() { return Map.of(); }
+                }
+                """);
+
+        String spec = new SourceScenarioDetector().generate(root, "App");
+        assertThat(spec).contains(
+                        "- Send GET /api/v1/projects\n- Expected: HTTP 2xx\n- Expected: JSON response",
+                        "- Open /\n- Expected: page path: /\n- Expected: visible heading: Security Overview",
+                        "- Open /findings\n- Expected: page path: /findings\n- Expected: visible heading: Ecosystem & Integrations")
+                .doesNotContain("[id]", "Finding Detail", "/search", "/api/admin/config", "/{id}");
+    }
+
     private void write(String file, String source) throws IOException {
         Path path = root.resolve(file);
         Files.createDirectories(path.getParent());
