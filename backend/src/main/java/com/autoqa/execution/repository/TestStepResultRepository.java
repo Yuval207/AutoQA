@@ -7,4 +7,5 @@ import java.util.UUID;
 
 public interface TestStepResultRepository extends JpaRepository<TestStepResult, UUID> {
     List<TestStepResult> findByExecutionIdOrderByStepIndex(UUID executionId);
+    List<TestStepResult> findByExecutionIdInOrderByExecutionIdAscStepIndexAsc(List<UUID> executionIds);
 }

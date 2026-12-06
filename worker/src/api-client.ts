@@ -1,15 +1,52 @@
+import * as fs from 'fs';
+import * as path from 'path';
 import { WorkerJob, ExecutionResult, BugFinding } from './types.js';
 
-const API_URL = process.env.AUTOQA_API_URL || 'http://localhost:8081';
+function loadRootEnv(): Record<string, string> {
+  const loaded: Record<string, string> = {};
+  const candidates = [
+    path.resolve(process.cwd(), '.env'),
+    path.resolve(process.cwd(), '../.env'),
+  ];
+  for (const envPath of candidates) {
+    if (!fs.existsSync(envPath)) continue;
+    try {
+      const lines = fs.readFileSync(envPath, 'utf8').split(/\r?\n/);
+      for (const rawLine of lines) {
+        const line = rawLine.trim();
+        if (!line || line.startsWith('#')) continue;
+        const eq = line.indexOf('=');
+        if (eq <= 0) continue;
+        const key = line.slice(0, eq).trim();
+        let val = line.slice(eq + 1).trim();
+        if ((val.startsWith('"') && val.endsWith('"')) || (val.startsWith("'") && val.endsWith("'"))) {
+          val = val.slice(1, -1);
+        }
+        if (!(key in loaded)) {
+          loaded[key] = val;
+        }
+      }
+      break;
+    } catch {
+      // Ignore unreadable .env
+    }
+  }
+  return loaded;
+}
 
-async function apiRequest(path: string, options: RequestInit = {}): Promise<Response> {
-  const url = `${API_URL}${path}`;
+const fileEnv = loadRootEnv();
+const API_URL = process.env.AUTOQA_API_URL || fileEnv.AUTOQA_API_URL || 'http://localhost:8081';
+const WORKER_SECRET = process.env.AUTOQA_WORKER_SECRET || fileEnv.AUTOQA_WORKER_SECRET || 'dev-worker-secret-change-in-production';
+
+async function apiRequest(apiPath: string, options: RequestInit = {}): Promise<Response> {
+  const url = `${API_URL}${apiPath}`;
   const response = await fetch(url, {
+    ...options,
     headers: {
       'Content-Type': 'application/json',
+      'X-Worker-Secret': WORKER_SECRET,
       ...options.headers,
     },
-    ...options,
   });
   return response;
 }

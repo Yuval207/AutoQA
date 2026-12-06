@@ -15,6 +15,11 @@ import {
 
 const TOKEN_KEY = 'autoqa_token';
 const USER_KEY = 'autoqa_user';
+const API_BASE = (import.meta.env.VITE_API_URL || '').replace(/\/+$/, '');
+
+function apiUrl(path: string): string {
+  return `${API_BASE}${path}`;
+}
 
 export function getStoredToken(): string | null {
   return localStorage.getItem(TOKEN_KEY);
@@ -59,7 +64,7 @@ async function apiFetch<T>(path: string, options: RequestInit = {}): Promise<T> 
     headers['Content-Type'] = 'application/json';
   }
 
-  const response = await fetch(path, {
+  const response = await fetch(apiUrl(path), {
     ...options,
     headers,
   });
@@ -224,7 +229,21 @@ export async function getDashboardStats(): Promise<DashboardStats> {
 }
 
 export function getArtifactUrl(runId: string, filename: string): string {
-  return `/api/artifacts/${runId}/${filename}`;
+  return apiUrl(`/api/artifacts/${encodeURIComponent(runId)}/${encodeURIComponent(filename)}`);
+}
+
+export async function fetchArtifactBlobUrl(runId: string, filename: string, signal?: AbortSignal): Promise<string> {
+  const token = getStoredToken();
+  const headers: Record<string, string> = {};
+  if (token) {
+    headers['Authorization'] = `Bearer ${token}`;
+  }
+  const response = await fetch(getArtifactUrl(runId, filename), { headers, signal });
+  if (!response.ok) {
+    throw new Error(`Failed to load artifact (${response.status})`);
+  }
+  const blob = await response.blob();
+  return URL.createObjectURL(blob);
 }
 
 export function subscribeToRunEvents(
@@ -232,7 +251,7 @@ export function subscribeToRunEvents(
   onEvent: (event: any) => void,
   onError?: (err: any) => void
 ): () => void {
-  const eventSource = new EventSource(`/api/runs/${runId}/events`);
+  const eventSource = new EventSource(apiUrl(`/api/runs/${runId}/events`));
   eventSource.onmessage = (e) => {
     try {
       const data = JSON.parse(e.data);

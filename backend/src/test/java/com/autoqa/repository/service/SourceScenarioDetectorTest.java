@@ -94,9 +94,10 @@ class SourceScenarioDetectorTest {
         when(features.save(any(Feature.class))).thenAnswer(returnsFirstArg());
         new FeatureParserService(specs, features, scenarios, projects).parseAndStore(projectId, userId,
                 new SourceScenarioDetector().generate(root, "Catalog"), "auto-detected-features.md", true);
-        var saved = ArgumentCaptor.forClass(TestScenario.class);
-        verify(scenarios).save(saved.capture());
-        TestScenario scenario = saved.getValue();
+        @SuppressWarnings("unchecked")
+        ArgumentCaptor<Iterable<TestScenario>> saved = ArgumentCaptor.forClass(Iterable.class);
+        verify(scenarios).saveAll(saved.capture());
+        TestScenario scenario = saved.getValue().iterator().next();
         var json = new ObjectMapper();
         assertThat(scenario.getSource()).isEqualTo("AUTO_DETECTED");
         assertThat(scenario.getDescription()).contains("app.js");
@@ -106,54 +107,86 @@ class SourceScenarioDetectorTest {
     }
 
     @Test
-    void detectsNextJsAppRouterViewsAndSpringGetEndpointsConservatively() throws IOException {
-        write("frontend/package.json", "{\"dependencies\":{\"next\":\"16.0.0\"}}");
-        write("frontend/src/app/page.tsx", """
-                export default function Home() {
-                  return (<div><h1><Lock className="w-5 h-5" />Security Overview</h1></div>);
-                }
-                """);
-        write("frontend/src/app/findings/page.tsx", """
-                const Badge = () => <span>Open</span>;
-                export default function Findings() {
+    void detectsNextJsAppRouterPagesAndFastApiEndpointsSkippingAuthAndDynamicOnes() throws IOException {
+        write("frontend/next.config.ts", "export default {};");
+        write("frontend/package.json", "{\"name\":\"web\",\"dependencies\":{\"next\":\"15.0.0\"}}");
+        write("frontend/src/app/(auth)/login/page.tsx", """
+                export default function LoginPage() {
                   return (
-                    <div>
-                      {toast && <div>Saved</div>}
-                      <h1>Ecosystem & Integrations</h1>
+                    <div className={styles.wrap}>
+                      {/* Header banner */}
+                      <h2>
+                        Welcome back
+                      </h2>
+                      <form onSubmit={handleSubmit}>{error && <span>{error}</span>}</form>
                     </div>
                   );
                 }
                 """);
-        write("frontend/src/app/findings/[id]/page.tsx", """
-                export default function FindingDetail() { return (<main><h1>Finding Detail</h1></main>); }
-                """);
-        write("backend/src/main/java/com/app/ProjectController.java", """
-                @RestController
-                @RequestMapping("/api/v1/projects")
-                public class ProjectController {
-                    @GetMapping
-                    public ResponseEntity<List<String>> list(Pageable pageable) { return null; }
-                    @GetMapping("/{id}")
-                    public String get(@PathVariable String id) { return id; }
-                    @GetMapping("/search")
-                    public List<String> search(@RequestParam String q) { return List.of(); }
+        write("frontend/src/app/practice/page.tsx", """
+                export default function PracticePage() {
+                  if (loading) {
+                    return (<div className="spinner" />);
+                  }
+                  return (
+                    <main>
+                      <h1>Practice Arena</h1>
+                      {items.map(i => <div key={i.id}>{i.title}</div>)}
+                    </main>
+                  );
                 }
                 """);
-        write("demo-vulnerable-app/src/main/java/com/vuln/AdminController.java", """
-                @RestController
-                @RequestMapping("/api/admin")
-                public class AdminController {
-                    @GetMapping("/config")
-                    public Map<String, String> config() { return Map.of(); }
+        write("frontend/src/app/page.tsx", """
+                export default function Home() {
+                  if (!isLoading && !user) {
+                    router.push('/login');
+                  }
+                  return (<main><h1>Protected Home</h1></main>);
                 }
+                """);
+        write("frontend/src/app/editor/[matchId]/page.tsx", "export default function Editor() { return (<h1>Editor</h1>); }");
+
+        write("backend/app/core/config.py", "class Settings:\n    API_V1_STR: str = \"/api/v1\"\nsettings = Settings()\n");
+        write("backend/app/main.py", """
+                from fastapi import FastAPI
+                from app.core.config import settings
+                from app.api import auth, questions
+                app = FastAPI()
+                app.include_router(auth.router, prefix=f"{settings.API_V1_STR}/auth", tags=["auth"])
+                app.include_router(questions.router, prefix=f"{settings.API_V1_STR}/questions", tags=["questions"])
+
+                @app.get("/")
+                async def root():
+                    return {"message": "Welcome to MeetCode API"}
+                """);
+        write("backend/app/api/questions.py", """
+                from fastapi import APIRouter, Depends
+                router = APIRouter()
+
+                @router.get("/")
+                async def read_questions(current_user = Depends(deps.get_current_user_optional)):
+                    return []
+
+                @router.get("/{slug}")
+                async def read_question(slug: str):
+                    return {}
+                """);
+        write("backend/app/api/auth.py", """
+                from fastapi import APIRouter, Depends
+                router = APIRouter()
+
+                @router.get("/me")
+                async def read_me(current_user = Depends(deps.get_current_user)):
+                    return {}
                 """);
 
-        String spec = new SourceScenarioDetector().generate(root, "App");
-        assertThat(spec).contains(
-                        "- Send GET /api/v1/projects\n- Expected: HTTP 2xx\n- Expected: JSON response",
-                        "- Open /\n- Expected: page path: /\n- Expected: visible heading: Security Overview",
-                        "- Open /findings\n- Expected: page path: /findings\n- Expected: visible heading: Ecosystem & Integrations")
-                .doesNotContain("[id]", "Finding Detail", "/search", "/api/admin/config", "/{id}");
+        String spec = new SourceScenarioDetector().generate(root, "Meetcode");
+        assertThat(spec)
+                .contains("- Send GET /\n- Expected: HTTP 2xx\n- Expected: JSON response")
+                .contains("- Send GET /api/v1/questions/\n- Expected: HTTP 2xx\n- Expected: JSON response")
+                .contains("- Open /login\n- Expected: page path: /login\n- Expected: visible heading: Welcome back")
+                .contains("- Open /practice\n- Expected: page path: /practice\n- Expected: visible heading: Practice Arena")
+                .doesNotContain("/api/v1/auth/me", "{slug}", "Protected Home", "[matchId]", "Editor");
     }
 
     private void write(String file, String source) throws IOException {

@@ -77,6 +77,7 @@ public class FeatureParserService {
             spec = specRepository.save(spec);
 
             // Create Feature and TestScenario entities
+            List<TestScenario> scenariosToSave = new ArrayList<>();
             for (ParsedFeature pf : parsedFeatures) {
                 Feature feature = new Feature();
                 feature.setSpecification(spec);
@@ -123,8 +124,12 @@ public class FeatureParserService {
                         scenario.setPreconditions(mapper.writeValueAsString(ps.preconditions));
                     }
 
-                    scenarioRepository.save(scenario);
+                    scenariosToSave.add(scenario);
                 }
+            }
+
+            if (!scenariosToSave.isEmpty()) {
+                scenarioRepository.saveAll(scenariosToSave);
             }
 
             return spec;

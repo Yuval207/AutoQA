@@ -29,6 +29,7 @@ import org.springframework.web.servlet.mvc.method.annotation.SseEmitter;
 import java.time.Instant;
 import java.util.*;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.stream.Collectors;
 
 @Service
@@ -49,7 +50,7 @@ public class TestRunService {
     private final com.autoqa.repository.service.RepositoryAnalyzer repositoryAnalyzer;
 
         // SSE emitters for live updates
-    private final Map<UUID, List<SseEmitter>> runEmitters = new ConcurrentHashMap<>();
+    private final Map<UUID, CopyOnWriteArrayList<SseEmitter>> runEmitters = new ConcurrentHashMap<>();
 
     @Value("${autoqa.storage.artifacts-path}")
     private String artifactsPath;
@@ -103,8 +104,8 @@ public class TestRunService {
             approvedScenarios = pendingScenarios;
             for (TestScenario s : approvedScenarios) {
                 s.setStatus("APPROVED");
-                scenarioRepository.save(s);
             }
+            scenarioRepository.saveAll(approvedScenarios);
         }
 
         if (approvedScenarios.stream().anyMatch(s -> "PARSED".equals(s.getSource())
@@ -125,13 +126,15 @@ public class TestRunService {
         run = testRunRepository.save(run);
 
                 // Create test execution entries for each scenario
+        List<TestExecution> executions = new ArrayList<>(approvedScenarios.size());
         for (TestScenario scenario : approvedScenarios) {
             TestExecution execution = new TestExecution();
             execution.setTestRun(run);
             execution.setScenario(scenario);
             execution.setStatus("PENDING");
-            executionRepository.save(execution);
+            executions.add(execution);
         }
+        executionRepository.saveAll(executions);
 
         return toRunResponse(run);
     }
@@ -151,16 +154,26 @@ public class TestRunService {
     }
 
     @Transactional(readOnly = true)
-    public TestRunDetailResponse getTestRunDetail(UUID runId) {
+    public TestRunDetailResponse getTestRunDetail(UUID runId, UUID userId) {
         TestRun run = testRunRepository.findById(runId)
                 .orElseThrow(() -> new ResourceNotFoundException("Test run not found"));
+        if (!run.getProject().getUser().getId().equals(userId)) {
+            throw new com.autoqa.common.exception.ForbiddenException("You do not have access to this test run");
+        }
 
         List<TestExecution> executions = executionRepository.findByTestRunIdOrderByCreatedAt(runId);
         List<BugFinding> findings = findingRepository.findByTestRunIdOrderByCreatedAt(runId);
 
+        List<UUID> executionIds = executions.stream().map(TestExecution::getId).toList();
+        Map<UUID, List<TestStepResult>> stepsByExecution = executionIds.isEmpty()
+                ? Map.of()
+                : stepResultRepository.findByExecutionIdInOrderByExecutionIdAscStepIndexAsc(executionIds)
+                        .stream()
+                        .collect(Collectors.groupingBy(s -> s.getExecution().getId()));
+
         List<TestExecutionDetail> executionDetails = executions.stream()
                 .map(ex -> {
-                    List<TestStepResult> steps = stepResultRepository.findByExecutionIdOrderByStepIndex(ex.getId());
+                    List<TestStepResult> steps = stepsByExecution.getOrDefault(ex.getId(), List.of());
                     TestScenario scenario = ex.getScenario();
                     Feature feature = scenario.getFeature();
                     return new TestExecutionDetail(
@@ -207,7 +220,7 @@ public class TestRunService {
      */
     @Transactional
     public Optional<WorkerJob> pollForJob() {
-        Optional<TestRun> runOpt = testRunRepository.findFirstByStatusOrderByCreatedAt("QUEUED");
+        Optional<TestRun> runOpt = testRunRepository.claimNextQueuedRun();
         if (runOpt.isEmpty()) return Optional.empty();
 
         TestRun run = runOpt.get();
@@ -246,12 +259,17 @@ public class TestRunService {
             absoluteExtractedPath = p.toString();
         }
 
-        // Self-heal environment config if missing or defaulting to root "npm start" when root has no package.json
+        // Self-heal environment config if missing, defaulting to invalid root "npm start", or using legacy broken Python commands
         if (absoluteExtractedPath != null) {
             java.nio.file.Path rootDir = java.nio.file.Paths.get(absoluteExtractedPath);
             boolean rootHasPkg = java.nio.file.Files.exists(rootDir.resolve("package.json"));
             String currentStartup = envConfig != null ? envConfig.getStartupCommand() : null;
-            if (envConfig == null || (!rootHasPkg && ("npm start".equals(currentStartup) || currentStartup == null || currentStartup.isBlank()))) {
+            String currentInstall = envConfig != null ? envConfig.getInstallCommand() : null;
+            boolean legacyBrokenPython = (currentInstall != null && currentInstall.contains("pip install") && !currentInstall.contains("-m pip"))
+                    || (currentStartup != null && currentStartup.contains("python main.py")
+                        && !java.nio.file.Files.exists(rootDir.resolve("main.py"))
+                        && !java.nio.file.Files.exists(rootDir.resolve("backend/main.py")));
+            if (envConfig == null || legacyBrokenPython || (!rootHasPkg && ("npm start".equals(currentStartup) || currentStartup == null || currentStartup.isBlank()))) {
                 var arch = repositoryAnalyzer.detectArchitecture(rootDir);
                 if (arch != null && arch.recommendedProfile != null) {
                     var prof = arch.recommendedProfile;
@@ -313,6 +331,9 @@ public class TestRunService {
         }
         testRunRepository.save(run);
         emitUpdate(runId, "status", Map.of("status", status));
+        if ("COMPLETED".equals(status) || "FAILED".equals(status) || "CANCELLED".equals(status)) {
+            completeEmitters(runId);
+        }
     }
 
     @Transactional
@@ -337,7 +358,8 @@ public class TestRunService {
         executionRepository.save(execution);
 
                 // Save step results
-        if (report.steps() != null) {
+        if (report.steps() != null && !report.steps().isEmpty()) {
+            List<TestStepResult> stepResults = new ArrayList<>(report.steps().size());
             for (StepResultReport step : report.steps()) {
                 TestStepResult stepResult = new TestStepResult();
                 stepResult.setExecution(execution);
@@ -353,8 +375,9 @@ public class TestRunService {
                 stepResult.setConsoleLogs(step.consoleLogs());
                 stepResult.setNetworkErrors(step.networkErrors());
                 stepResult.setDurationMs(step.durationMs());
-                stepResultRepository.save(stepResult);
+                stepResults.add(stepResult);
             }
+            stepResultRepository.saveAll(stepResults);
         }
 
                 // Update run counters
@@ -417,6 +440,7 @@ public class TestRunService {
         }
         testRunRepository.save(run);
         emitUpdate(runId, "completed", Map.of("status", run.getStatus()));
+        completeEmitters(runId);
     }
 
     private void updateRunCounts(TestRun run) {
@@ -438,9 +462,15 @@ public class TestRunService {
     }
 
         // SSE Support
-    public SseEmitter subscribe(UUID runId) {
+    @Transactional(readOnly = true)
+    public SseEmitter subscribe(UUID runId, UUID userId) {
+        TestRun run = testRunRepository.findById(runId)
+                .orElseThrow(() -> new ResourceNotFoundException("Test run not found"));
+        if (!run.getProject().getUser().getId().equals(userId)) {
+            throw new com.autoqa.common.exception.ForbiddenException("You do not have access to this test run");
+        }
         SseEmitter emitter = new SseEmitter(300_000L); // 5 min timeout
-        runEmitters.computeIfAbsent(runId, k -> new ArrayList<>()).add(emitter);
+        runEmitters.computeIfAbsent(runId, k -> new CopyOnWriteArrayList<>()).add(emitter);
         emitter.onCompletion(() -> removeEmitter(runId, emitter));
         emitter.onTimeout(() -> removeEmitter(runId, emitter));
         emitter.onError(e -> removeEmitter(runId, emitter));
@@ -448,7 +478,7 @@ public class TestRunService {
     }
 
     private void emitUpdate(UUID runId, String eventType, Map<String, Object> data) {
-        List<SseEmitter> emitters = runEmitters.get(runId);
+        CopyOnWriteArrayList<SseEmitter> emitters = runEmitters.get(runId);
         if (emitters == null) return;
 
         List<SseEmitter> dead = new ArrayList<>();
@@ -461,13 +491,32 @@ public class TestRunService {
                 dead.add(emitter);
             }
         }
-        emitters.removeAll(dead);
+        if (!dead.isEmpty()) {
+            emitters.removeAll(dead);
+            if (emitters.isEmpty()) {
+                runEmitters.remove(runId, emitters);
+            }
+        }
     }
 
     private void removeEmitter(UUID runId, SseEmitter emitter) {
-        List<SseEmitter> emitters = runEmitters.get(runId);
+        CopyOnWriteArrayList<SseEmitter> emitters = runEmitters.get(runId);
         if (emitters != null) {
             emitters.remove(emitter);
+            if (emitters.isEmpty()) {
+                runEmitters.remove(runId, emitters);
+            }
+        }
+    }
+
+    private void completeEmitters(UUID runId) {
+        CopyOnWriteArrayList<SseEmitter> emitters = runEmitters.remove(runId);
+        if (emitters != null) {
+            for (SseEmitter emitter : emitters) {
+                try {
+                    emitter.complete();
+                } catch (Exception ignored) {}
+            }
         }
     }
 
@@ -499,7 +548,7 @@ public class TestRunService {
                 run.getTotalScenarios(), run.getPassedCount(), run.getFailedCount(),
                 run.getErrorCount(), run.getSkippedCount(), run.getAppUrl(),
                 run.getStartedAt(), run.getCompletedAt(), run.getDurationMs(),
-                run.getErrorMessage(), run.getCreatedAt()
+                run.getErrorMessage(), run.getStartupLog(), run.getCreatedAt()
         );
     }
     private String ensureValidJson(String value, boolean isArray) {

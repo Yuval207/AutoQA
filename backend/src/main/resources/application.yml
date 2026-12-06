@@ -3,17 +3,19 @@ server:
 
 spring:
   config:
-    # Backend runs from backend/, so the project-root .env is one level up
-    import: optional:file:../.env[.properties]
+    # Support starting backend from either repo root or backend/
+    import:
+      - optional:file:.env[.properties]
+      - optional:file:../.env[.properties]
   servlet:
     multipart:
       enabled: true
       max-file-size: ${MAX_UPLOAD_SIZE_MB:1024}MB
       max-request-size: ${MAX_UPLOAD_SIZE_MB:1024}MB
   datasource:
-    url: ${SPRING_DATASOURCE_URL:jdbc:postgresql://ep-nameless-breeze-b5em49z5-pooler.c-7.us-east-2.aws.neon.tech/neondb?sslmode=require}
-    username: ${SPRING_DATASOURCE_USERNAME:neondb_owner}
-    password: ${SPRING_DATASOURCE_PASSWORD:npg_N9eOgnEqpj4C}
+    url: ${SPRING_DATASOURCE_URL:jdbc:postgresql://localhost:5432/autoqa}
+    username: ${SPRING_DATASOURCE_USERNAME:autoqa}
+    password: ${SPRING_DATASOURCE_PASSWORD:autoqa_dev_password}
     hikari:
       maximum-pool-size: 10
       minimum-idle: 5
@@ -53,6 +55,10 @@ autoqa:
   jwt:
     secret: ${JWT_SECRET:dev-only-change-in-production-must-be-at-least-64-characters-long-for-hs512}
     expiration-ms: ${JWT_EXPIRATION_MS:86400000}
+  worker:
+    secret: ${AUTOQA_WORKER_SECRET:dev-worker-secret-change-in-production}
+  cors:
+    allowed-origins: ${CORS_ALLOWED_ORIGINS:http://localhost:5173,http://localhost:3000}
   storage:
     artifacts-path: ${ARTIFACT_STORAGE_PATH:./data/artifacts}
     uploads-path: ${UPLOAD_STORAGE_PATH:./data/uploads}

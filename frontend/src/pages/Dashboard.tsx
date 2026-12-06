@@ -2,6 +2,7 @@ import React, { useState, useEffect } from 'react';
 import { Link, useNavigate } from 'react-router-dom';
 import * as api from '../api/client';
 import { DashboardStats, Project, TestRun } from '../api/types';
+import { getProjectFramework, getProjectPort } from '../utils/projectHelpers';
 import { StatusBadge } from '../components/StatusBadge';
 import {
   Layers,
@@ -410,9 +411,9 @@ export const Dashboard: React.FC = () => {
                       <StatusBadge status={p.status} size="sm" />
                     </div>
                     <div className="mt-2 flex items-center gap-3 text-[11px] text-slate-400">
-                      <span>Framework: {p.detectedFramework || 'Auto-detect'}</span>
+                      <span className="truncate">Framework: {getProjectFramework(p)}</span>
                       <span>•</span>
-                      <span>Port {p.port || 3000}</span>
+                      <span className="shrink-0">Port {getProjectPort(p)}</span>
                     </div>
                   </Link>
                 ))}

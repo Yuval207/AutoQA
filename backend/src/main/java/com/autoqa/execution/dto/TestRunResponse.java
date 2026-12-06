@@ -17,5 +17,6 @@ public record TestRunResponse(
         Instant completedAt,
         Long durationMs,
         String errorMessage,
+        String startupLog,
         Instant createdAt
 ) {}

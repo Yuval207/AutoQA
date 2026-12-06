@@ -9,6 +9,7 @@ import {
   ArchitectureAnalysis,
   ExecutionProfile,
 } from '../api/types';
+import { getProjectFramework, getProjectPort } from '../utils/projectHelpers';
 import { StatusBadge } from '../components/StatusBadge';
 import {
   FolderGit2,
@@ -43,6 +44,7 @@ export const ProjectDetail: React.FC = () => {
   const [loading, setLoading] = useState(true);
   const [triggeringRun, setTriggeringRun] = useState(false);
   const [generatingScenarios, setGeneratingScenarios] = useState(false);
+  const [detectNotice, setDetectNotice] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
 
   // Markdown upload/paste modal
@@ -171,12 +173,20 @@ export const ProjectDetail: React.FC = () => {
   const handleAutoDetectScenarios = async () => {
     if (!projectId) return;
     setGeneratingScenarios(true);
+    setDetectNotice(null);
     setError(null);
     try {
       const generated = await api.generateScenarios(projectId);
       setScenarios(generated);
       const updatedSpecs = await api.getSpecifications(projectId).catch(() => []);
       setSpecs(updatedSpecs);
+      if (generated.length === 0) {
+        setDetectNotice(
+          'No unauthenticated static routes or visible headings could be auto-detected from source files. Add a custom Feature Specification to test authenticated or dynamic flows.'
+        );
+      } else {
+        setDetectNotice(`Auto-detected ${generated.length} smoke test scenario(s) from codebase.`);
+      }
     } catch (err: any) {
       setError(err.message || 'Failed to auto-detect scenarios from codebase');
     } finally {
@@ -338,11 +348,11 @@ export const ProjectDetail: React.FC = () => {
             <div className="mt-4 flex flex-wrap items-center gap-4 text-xs font-mono text-slate-400">
               <span className="flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-slate-950/60 border border-slate-800">
                 <Cpu className="w-3.5 h-3.5 text-indigo-400" />
-                <span>{project.detectedFramework || 'Node.js'}</span>
+                <span>{getProjectFramework(project)}</span>
               </span>
               <span className="flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-slate-950/60 border border-slate-800">
                 <Terminal className="w-3.5 h-3.5 text-cyan-400" />
-                <span>Port {project.port || 3000}</span>
+                <span>Port {getProjectPort(project)}</span>
               </span>
               <span className="flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-slate-950/60 border border-slate-800">
                 <ShieldCheck className="w-3.5 h-3.5 text-emerald-400" />
@@ -468,6 +478,22 @@ export const ProjectDetail: React.FC = () => {
               )}
             </div>
           </div>
+
+          {detectNotice && (
+            <div className="p-3.5 rounded-xl bg-indigo-500/10 border border-indigo-500/20 text-indigo-200 text-xs flex items-center justify-between gap-3">
+              <div className="flex items-center gap-2">
+                <Sparkles className="w-4 h-4 text-indigo-400 shrink-0" />
+                <span>{detectNotice}</span>
+              </div>
+              <button
+                type="button"
+                onClick={() => setDetectNotice(null)}
+                className="text-slate-400 hover:text-white p-1 rounded"
+              >
+                <X className="w-3.5 h-3.5" />
+              </button>
+            </div>
+          )}
 
           {scenarios.length === 0 ? (
             <div className="py-16 text-center border border-dashed border-slate-800 rounded-2xl bg-slate-900/30 p-8">

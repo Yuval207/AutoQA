@@ -109,3 +109,31 @@ test('a failed image write keeps the HTTP evidence without publishing a broken l
   expect(finding?.evidenceRefs).toBeNull();
   expect(result.steps[0].screenshotPath).toBeNull();
 });
+
+test('a UI assertion failure on a rendered page captures an actual browser screenshot', async ({ page }, info) => {
+  const base = 'http://fixture.test';
+  await page.route(`${base}/dashboard`, route => route.fulfill({
+    contentType: 'text/html',
+    body: '<main><h1>Live Dashboard</h1><p>Status: Idle</p></main>',
+  }));
+  const { result, finding } = await executeScenario(
+    new ActionExecutor(page, base, info.outputDir, 'run'),
+    plan([{ type: 'NAVIGATE', target: '/dashboard' }], 'Status: Active')
+  );
+  expect(result.status).toBe('FAILED');
+  expect(finding?.evidenceRefs).toBe('case_step_2_failure.png');
+  expect(result.steps[1].screenshotPath).toBe('case_step_2_failure.png');
+  const bytes = await readFile(join(info.outputDir, 'run', 'case_step_2_failure.png'));
+  expect(bytes.subarray(1, 4).toString()).toBe('PNG');
+});
+
+test('NAVIGATE and API_REQUEST block disallowed external origins', async ({ page }, info) => {
+  const executor = new ActionExecutor(page, 'http://127.0.0.1:4100', info.outputDir, 'run', 'http://127.0.0.1:4000');
+  const nav = await executeScenario(executor, plan([{ type: 'NAVIGATE', target: 'http://169.254.169.254/latest/meta-data/' }]));
+  expect(nav.result.status).toBe('FAILED');
+  expect(nav.result.actualResult).toContain('blocked by security policy');
+
+  const api = await executeScenario(executor, plan([{ type: 'API_REQUEST', target: '//evil.example/steal' }]));
+  expect(api.result.status).toBe('FAILED');
+  expect(api.result.actualResult).toContain('blocked by security policy');
+});

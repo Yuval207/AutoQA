@@ -75,7 +75,7 @@ export class ActionExecutor {
     });
     page.on('response', res => {
       const req = res.request();
-      if (this.requests.has(req) && (res.status() >= 400 || req.isNavigationRequest())) {
+      if (this.requests.has(req) && res.status() >= 400) {
         addEntry(this.network, `${req.method()} ${displayUrl(res.url())} - ${httpStatus(res.status())}`);
       }
     });
@@ -164,7 +164,7 @@ export class ActionExecutor {
         }
         case 'API_REQUEST': {
           const method = (action.value || 'GET').toUpperCase();
-          const url = `${this.apiBaseUrl.replace(/\/+$/, '')}/${target.replace(/^\/+/, '')}`;
+          const url = this.resolveApiUrl(target);
           const request = `${method} ${displayUrl(url)}`;
           expected = `Receive ${hasStatusAssertion ? 'an HTTP response' : 'a successful response'} from ${request}`;
           const res = await this.page.request.fetch(url, {
@@ -283,18 +283,46 @@ export class ActionExecutor {
 
   private async settlePage() {
     try {
-      await this.page.waitForLoadState('networkidle', { timeout: 3000 });
+      await this.page.waitForLoadState('load', { timeout: 2000 });
+    } catch (error) {
+      if (!(error instanceof errors.TimeoutError)) throw error;
+    }
+    try {
+      await this.page.waitForLoadState('networkidle', { timeout: 600 });
     } catch (error) {
       if (!(error instanceof errors.TimeoutError)) throw error; // Dev servers can keep polling indefinitely.
     }
   }
 
+  private assertAllowedUrl(url: URL, ...allowedBases: string[]): string {
+    if (url.protocol !== 'http:' && url.protocol !== 'https:') {
+      throw new Error('Navigation to external or disallowed origin is blocked by security policy.');
+    }
+    const allowedOrigins = allowedBases.map(b => new URL(b).origin);
+    if (!allowedOrigins.includes(url.origin)) {
+      throw new Error('Navigation to external or disallowed origin is blocked by security policy.');
+    }
+    return url.href;
+  }
+
   private resolveUrl(target: string): string {
-    if (/^https?:\/\//i.test(target)) return target;
+    if (/^[a-z][a-z0-9+.-]*:/i.test(target) || target.startsWith('//')) {
+      const parsed = target.startsWith('//') ? new URL(`${new URL(this.baseUrl).protocol}${target}`) : new URL(target);
+      return this.assertAllowedUrl(parsed, this.baseUrl, this.apiBaseUrl);
+    }
     const base = this.baseUrl.replace(/\/+$/, '');
-    if (target.startsWith('/')) return base + target;
+    if (target.startsWith('/')) return this.assertAllowedUrl(new URL(target, this.baseUrl), this.baseUrl, this.apiBaseUrl);
     const name = target.replace(/^the\s+/i, '').replace(/\s+page$/i, '').replace(/\s+/g, '').toLowerCase();
     return `${base}/${/^(home|homepage)$/.test(name) ? '' : name}`;
+  }
+
+  private resolveApiUrl(target: string): string {
+    if (/^[a-z][a-z0-9+.-]*:/i.test(target) || target.startsWith('//')) {
+      const parsed = target.startsWith('//') ? new URL(`${new URL(this.apiBaseUrl).protocol}${target}`) : new URL(target);
+      return this.assertAllowedUrl(parsed, this.apiBaseUrl, this.baseUrl);
+    }
+    const normalizedPath = target.startsWith('/') ? target : `/${target}`;
+    return this.assertAllowedUrl(new URL(normalizedPath, this.apiBaseUrl), this.apiBaseUrl, this.baseUrl);
   }
 
   private resolveLocator(target: string, fieldOnly = false): Locator {
@@ -319,12 +347,12 @@ export class ActionExecutor {
     const consoleLines = [...this.consoleLogs];
     const network = [...this.network];
     const failed = status === 'FAILED' || status === 'ERROR';
-    if (failed && (network.length || consoleLines.length)) {
-      // When there are console errors (internal frontend alerts), capture the actual page
-      // screenshot so the user can see the alert/error state, instead of the network diagnostics page.
-      if (consoleLines.length > 0 && network.length === 0) {
-        screenshotPath = await this.capturePageScreenshot(`${executionId}_step_${stepIndex}_diagnostics.png`);
-      } else {
+    if (failed) {
+      if (this.api !== null) {
+        screenshotPath = await this.captureDiagnostics(`${executionId}_step_${stepIndex}_diagnostics.png`, stepIndex, expected, observed, network, consoleLines);
+      } else if (/^https?:\/\//i.test(this.page.url())) {
+        screenshotPath = await this.capturePageScreenshot(`${executionId}_step_${stepIndex}_failure.png`);
+      } else if (network.length || consoleLines.length) {
         screenshotPath = await this.captureDiagnostics(`${executionId}_step_${stepIndex}_diagnostics.png`, stepIndex, expected, observed, network, consoleLines);
       }
     }
@@ -339,11 +367,16 @@ export class ActionExecutor {
 
   private async capturePageScreenshot(name: string): Promise<string | null> {
     try {
+      await this.page.evaluate(() => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)))).catch(() => {});
       await mkdir(this.screenshotDir, { recursive: true });
-      await this.page.screenshot({ path: path.join(this.screenshotDir, name), fullPage: true, timeout: 5000 });
+      await this.page.screenshot({
+        path: path.join(this.screenshotDir, name),
+        fullPage: false,
+        timeout: 5000,
+      });
       return name;
     } catch (error) {
-      console.warn('Could not capture page screenshot for console diagnostics:', describeError(error));
+      console.warn('Could not capture failure page screenshot:', describeError(error));
       return null;
     }
   }

@@ -62,6 +62,9 @@ public class JwtAuthFilter extends OncePerRequestFilter {
         if (cached != null && cached.expiresAt() > now) {
             return cached.user();
         }
+        if (userCache.size() > 500) {
+            userCache.entrySet().removeIf(e -> e.getValue().expiresAt() <= now);
+        }
         User user = userRepository.findById(userId).orElse(null);
         if (user != null) {
             userCache.put(userId, new CachedUser(user, now + USER_CACHE_TTL_MS));

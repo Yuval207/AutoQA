@@ -48,6 +48,13 @@ public class ProjectService {
     private static final long MAX_ENTRIES = 200000;
     private static final long MAX_TOTAL_SIZE = 2048L * 1024 * 1024; // 2GB
 
+    private static final Set<String> SCAN_EXCLUDED_DIRS = Set.of(
+            "node_modules", ".git", "dist", "build", "target", ".next", "__pycache__",
+            ".gradle", ".idea", ".vscode", "coverage", ".nyc_output", "__MACOSX"
+    );
+
+    private static final com.fasterxml.jackson.databind.ObjectMapper JSON_MAPPER = new com.fasterxml.jackson.databind.ObjectMapper();
+
     private final ProjectRepository projectRepository;
     private final RepositorySourceRepository repoSourceRepository;
     private final EnvironmentConfigRepository envConfigRepository;
@@ -221,12 +228,12 @@ public class ProjectService {
 
         // Analyze repository
         try {
-            String analysis = repositoryAnalyzer.analyze(effectiveRoot);
-            repoSource.setAnalysisResult(analysis);
+            RepositoryAnalyzer.AnalysisBundle bundle = repositoryAnalyzer.analyzeWithArchitecture(effectiveRoot);
+            repoSource.setAnalysisResult(bundle.analysisJson());
             repoSource.setStatus("ANALYZED");
 
-            // Auto-configure environment from analysis
-            autoConfigureEnvironment(project, analysis, effectiveRoot);
+            // Auto-configure environment from analysis (reusing single-pass architecture detection)
+            autoConfigureEnvironment(project, bundle.architecture());
 
             // Detect project type
             String projectType = repositoryAnalyzer.detectProjectType(effectiveRoot);
@@ -256,6 +263,23 @@ public class ProjectService {
         Path rootPath = Paths.get(repoSource.getExtractedPath());
         if (!Files.exists(rootPath)) {
             throw new BadRequestException("Extracted repository path not found: " + rootPath);
+        }
+
+        try {
+            RepositoryAnalyzer.AnalysisBundle bundle = repositoryAnalyzer.analyzeWithArchitecture(rootPath);
+            repoSource.setAnalysisResult(bundle.analysisJson());
+            repoSourceRepository.save(repoSource);
+
+            var existingEnv = envConfigRepository.findByProjectId(projectId).orElse(null);
+            String curInstall = existingEnv != null && existingEnv.getInstallCommand() != null ? existingEnv.getInstallCommand() : "";
+            String curStartup = existingEnv != null && existingEnv.getStartupCommand() != null ? existingEnv.getStartupCommand() : "";
+            boolean hasLegacyBrokenPython = (curInstall.contains("pip install") && !curInstall.contains("-m pip"))
+                    || (curStartup.contains("python main.py") && !Files.exists(rootPath.resolve("main.py")) && !Files.exists(rootPath.resolve("backend/main.py")));
+            if (existingEnv == null || hasLegacyBrokenPython) {
+                autoConfigureEnvironment(project, bundle.architecture());
+            }
+        } catch (IOException e) {
+            log.warn("Could not refresh repository architecture for project {}", projectId, e);
         }
 
         String projectType = project.getProjectType() != null ? project.getProjectType() : repositoryAnalyzer.detectProjectType(rootPath);
@@ -306,9 +330,9 @@ public class ProjectService {
             }
         }
 
-        try (var stream = RepositoryAnalyzer.walkSkipping(rootPath, 3, Set.of("node_modules"))) {
+        try (var stream = RepositoryAnalyzer.walkSkipping(rootPath, 3, SCAN_EXCLUDED_DIRS)) {
             var featureFile = stream
-                    .filter(p -> p.toString().endsWith(".feature") && !p.toString().contains("node_modules"))
+                    .filter(p -> p.toString().endsWith(".feature"))
                     .findFirst();
             if (featureFile.isPresent()) {
                 return featureFile;
@@ -361,13 +385,51 @@ public class ProjectService {
                     return c;
                 });
 
+        if (request.port() != null) {
+            if (request.port() < 1 || request.port() > 65535) {
+                throw new BadRequestException("Port must be between 1 and 65535");
+            }
+            config.setPort(request.port());
+        }
+        if (request.healthCheckPath() != null) {
+            String hp = request.healthCheckPath().trim();
+            if (!hp.startsWith("/") || hp.chars().anyMatch(Character::isWhitespace)) {
+                throw new BadRequestException("Health check path must start with '/' and contain no whitespace");
+            }
+            config.setHealthCheckPath(hp);
+        }
+        if (request.environmentVariables() != null) {
+            String envJson = request.environmentVariables().trim();
+            if (!envJson.isEmpty()) {
+                try {
+                    if (!JSON_MAPPER.readTree(envJson).isObject()) {
+                        throw new BadRequestException("Environment variables must be a JSON object");
+                    }
+                } catch (BadRequestException e) {
+                    throw e;
+                } catch (Exception e) {
+                    throw new BadRequestException("Environment variables must be valid JSON");
+                }
+            }
+            config.setEnvironmentVariables(envJson.isEmpty() ? null : envJson);
+        }
+        if (request.workingDirectory() != null) {
+            String wd = request.workingDirectory().trim().replace('\\', '/');
+            if (!wd.isEmpty()) {
+                if (Paths.get(wd).isAbsolute() || wd.equals("..") || wd.startsWith("../") || wd.contains("/../") || wd.endsWith("/..")) {
+                    throw new BadRequestException("Working directory must stay within the project workspace");
+                }
+            }
+            config.setWorkingDirectory(wd.isEmpty() ? "." : wd);
+        }
+        if (request.startupTimeoutSeconds() != null) {
+            if (request.startupTimeoutSeconds() < 5 || request.startupTimeoutSeconds() > 300) {
+                throw new BadRequestException("Startup timeout must be between 5 and 300 seconds");
+            }
+            config.setStartupTimeoutSeconds(request.startupTimeoutSeconds());
+        }
         if (request.startupCommand() != null) config.setStartupCommand(request.startupCommand());
         if (request.installCommand() != null) config.setInstallCommand(request.installCommand());
-        if (request.port() != null) config.setPort(request.port());
-        if (request.healthCheckPath() != null) config.setHealthCheckPath(request.healthCheckPath());
-        if (request.environmentVariables() != null) config.setEnvironmentVariables(request.environmentVariables());
-        if (request.workingDirectory() != null) config.setWorkingDirectory(request.workingDirectory());
-        if (request.startupTimeoutSeconds() != null) config.setStartupTimeoutSeconds(request.startupTimeoutSeconds());
 
         envConfigRepository.save(config);
 
@@ -382,9 +444,10 @@ public class ProjectService {
 
         try (ZipFile zipFile = new ZipFile(zipPath.toFile())) {
             Enumeration<? extends ZipEntry> entries = zipFile.entries();
+            byte[] buffer = new byte[65536];
             while (entries.hasMoreElements()) {
                 ZipEntry entry = entries.nextElement();
-                String entryName = entry.getName();
+                String entryName = entry.getName().replace('\\', '/');
 
                 // Path traversal protection
                 Path resolved = destDirAbsolute.resolve(entryName).normalize();
@@ -408,28 +471,22 @@ public class ProjectService {
                     if (resolved.getParent() != null) {
                         Files.createDirectories(resolved.getParent());
                     }
-
-                    // Size limit check
-                    totalSize += entry.getSize() >= 0 ? entry.getSize() : 0;
-                    if (totalSize > MAX_TOTAL_SIZE) {
-                        throw new BadRequestException("Extracted archive exceeds maximum size limit");
+                    if (Files.isSymbolicLink(resolved)) {
+                        throw new BadRequestException("Archive contains unsupported symbolic link: " + entryName);
                     }
 
-                    // Write with size tracking
-                    long written = 0;
-                    byte[] buffer = new byte[8192];
+                    // Enforce cumulative extracted size strictly from actual decompressed bytes
                     try (InputStream is = zipFile.getInputStream(entry);
                          OutputStream out = Files.newOutputStream(resolved)) {
                         int len;
                         while ((len = is.read(buffer)) > 0) {
-                            written += len;
-                            if (written > MAX_TOTAL_SIZE) {
+                            totalSize += len;
+                            if (totalSize > MAX_TOTAL_SIZE) {
                                 throw new BadRequestException("Extracted archive exceeds maximum size limit");
                             }
                             out.write(buffer, 0, len);
                         }
                     }
-                    totalSize += written;
                 }
             }
         }
@@ -457,7 +514,7 @@ public class ProjectService {
         return extractDir;
     }
 
-    private void autoConfigureEnvironment(Project project, String analysis, Path rootPath) {
+    private void autoConfigureEnvironment(Project project, RepositoryAnalyzer.ArchitectureAnalysis arch) {
         EnvironmentConfiguration config = envConfigRepository.findByProjectId(project.getId())
                 .orElseGet(() -> {
                     EnvironmentConfiguration c = new EnvironmentConfiguration();
@@ -466,7 +523,6 @@ public class ProjectService {
                 });
 
         // Use deep architecture analysis to pick the optimal execution profile
-        RepositoryAnalyzer.ArchitectureAnalysis arch = repositoryAnalyzer.detectArchitecture(rootPath);
         if (arch != null && arch.recommendedProfile != null) {
             RepositoryAnalyzer.ExecutionProfile prof = arch.recommendedProfile;
             config.setWorkingDirectory(prof.workingDirectory);

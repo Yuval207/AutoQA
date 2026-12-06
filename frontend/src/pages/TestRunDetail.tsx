@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import { createPortal } from 'react-dom';
 import { useParams, Link } from 'react-router-dom';
 import * as api from '../api/client';
@@ -52,6 +52,65 @@ function RecordedDiagnostics({ network, consoleLog }: { network: string | null; 
 }
 
 const isDiagnosticsImage = (ref: string) => ref.endsWith('_diagnostics.png');
+const isFailureImage = (ref: string) => ref.endsWith('_failure.png');
+const isImageEvidence = (ref: string) => /\.(png|jpe?g|webp)$/i.test(ref);
+
+function useArtifactObjectUrl(runId: string | undefined, filename: string | null) {
+  const [objectUrl, setObjectUrl] = useState<string | null>(null);
+  const [error, setError] = useState(false);
+
+  useEffect(() => {
+    if (!runId || !filename) {
+      setObjectUrl(null);
+      setError(false);
+      return;
+    }
+    const controller = new AbortController();
+    let createdUrl: string | null = null;
+    setError(false);
+    setObjectUrl(null);
+
+    api.fetchArtifactBlobUrl(runId, filename, controller.signal)
+      .then((url) => {
+        createdUrl = url;
+        setObjectUrl(url);
+      })
+      .catch((err) => {
+        if (err?.name !== 'AbortError') {
+          setError(true);
+        }
+      });
+
+    return () => {
+      controller.abort();
+      if (createdUrl) {
+        URL.revokeObjectURL(createdUrl);
+      }
+    };
+  }, [runId, filename]);
+
+  return { objectUrl, error };
+}
+
+const AuthenticatedArtifactImage: React.FC<{
+  runId: string;
+  filename: string;
+  alt: string;
+  className?: string;
+  onErrorState?: () => void;
+}> = ({ runId, filename, alt, className, onErrorState }) => {
+  const { objectUrl, error } = useArtifactObjectUrl(runId, filename);
+
+  useEffect(() => {
+    if (error && onErrorState) onErrorState();
+  }, [error, onErrorState]);
+
+  if (error || !objectUrl) {
+    return null;
+  }
+
+  return <img src={objectUrl} alt={alt} loading="lazy" className={className} />;
+};
 
 export const TestRunDetail: React.FC = () => {
   const { runId } = useParams<{ runId: string }>();
@@ -59,9 +118,13 @@ export const TestRunDetail: React.FC = () => {
   const [detail, setDetail] = useState<TestRunDetailResponse | null>(null);
   const [loading, setLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
-  const [selectedScreenshot, setSelectedScreenshot] = useState<string | null>(null);
-  const [imageError, setImageError] = useState(false);
+  const [selectedScreenshot, setSelectedScreenshot] = useState<{ runId: string; filename: string } | null>(null);
   const [expandedExecutions, setExpandedExecutions] = useState<Record<string, boolean>>({});
+  const inFlightRef = useRef(false);
+  const { objectUrl: modalImageUrl, error: imageError } = useArtifactObjectUrl(
+    selectedScreenshot?.runId,
+    selectedScreenshot?.filename || null
+  );
 
   const parseEvidenceRefs = (raw: string | null | undefined): string[] => {
     if (!raw) return [];
@@ -82,18 +145,23 @@ export const TestRunDetail: React.FC = () => {
   };
 
   const stepLabel = (ref: string) => {
-    const m = ref.match(/_step_(\d+)(?:_diagnostics)?\./);
-    const kind = isDiagnosticsImage(ref) ? 'Diagnostics capture' : 'Requested screenshot';
+    const m = ref.match(/_step_(\d+)(?:_diagnostics|_failure)?\./);
+    const kind = isDiagnosticsImage(ref)
+      ? 'API / network diagnostics'
+      : isFailureImage(ref)
+      ? 'Failure screenshot'
+      : 'Captured screenshot';
     return m ? `Step ${m[1]}: ${kind}` : kind;
   };
 
-  const openScreenshot = (url: string) => {
-    setImageError(false);
-    setSelectedScreenshot(url);
+  const openScreenshot = (targetRunId: string, filename: string) => {
+    setSelectedScreenshot({ runId: targetRunId, filename });
   };
 
   const loadData = async (silent = false) => {
     if (!runId) return;
+    if (silent && inFlightRef.current) return;
+    inFlightRef.current = true;
     if (!silent) setRefreshing(true);
 
     try {
@@ -111,6 +179,7 @@ export const TestRunDetail: React.FC = () => {
     } catch (err) {
       console.error('Failed to load run details:', err);
     } finally {
+      inFlightRef.current = false;
       setLoading(false);
       setRefreshing(false);
     }
@@ -118,25 +187,22 @@ export const TestRunDetail: React.FC = () => {
 
   useEffect(() => {
     loadData();
+  }, [runId]);
 
-    // Subscribe to SSE events if available, or poll while run is active
-    let interval: any = null;
+  const runStatus = detail?.run.status;
+  useEffect(() => {
     const isRunning =
-      detail?.run.status === 'QUEUED' ||
-      detail?.run.status === 'PREPARING' ||
-      detail?.run.status === 'STARTING_ENVIRONMENT' ||
-      detail?.run.status === 'RUNNING_TESTS';
+      runStatus === 'QUEUED' ||
+      runStatus === 'PREPARING' ||
+      runStatus === 'STARTING_ENVIRONMENT' ||
+      runStatus === 'RUNNING_TESTS';
 
-    if (isRunning || !detail) {
-      interval = setInterval(() => {
-        loadData(true);
-      }, 2000);
-    }
-
-    return () => {
-      if (interval) clearInterval(interval);
-    };
-  }, [runId, detail?.run.status]);
+    if (!runId || !isRunning) return;
+    const interval = setInterval(() => {
+      loadData(true);
+    }, 2000);
+    return () => clearInterval(interval);
+  }, [runId, runStatus]);
 
   const toggleExecution = (id: string) => {
     setExpandedExecutions((prev) => ({ ...prev, [id]: !prev[id] }));
@@ -283,6 +349,16 @@ export const TestRunDetail: React.FC = () => {
               <span>Execution Error</span>
             </div>
             <div className="font-mono text-rose-300/90">{run.errorMessage}</div>
+            {run.startupLog && (
+              <details className="mt-3">
+                <summary className="cursor-pointer text-[11px] font-semibold text-rose-200 hover:underline">
+                  View Startup Diagnostics Log
+                </summary>
+                <pre className="mt-2 p-3 rounded-lg bg-slate-950/90 border border-rose-500/20 text-[11px] font-mono text-slate-300 max-h-60 overflow-auto whitespace-pre-wrap break-all">
+                  {run.startupLog}
+                </pre>
+              </details>
+            )}
             <p className="mt-2 text-[11px] text-slate-400">
               Note: When the application environment fails to initialize or encounters a setup error, test scenarios are not executed, so individual browser step screenshots are not captured. Inspect the service logs in <code className="text-slate-300">logs/worker.log</code> or <code className="text-slate-300">logs/app-under-test.log</code> for full startup diagnostics.
             </p>
@@ -305,7 +381,7 @@ export const TestRunDetail: React.FC = () => {
           <div className="space-y-4">
             {findings.map((bug) => {
               const steps = parseList(bug.reproductionSteps).map((s) => s.replace(/^\d+\.\s*/, ''));
-              const evidence = parseEvidenceRefs(bug.evidenceRefs).filter(isDiagnosticsImage);
+              const evidence = parseEvidenceRefs(bug.evidenceRefs).filter(isImageEvidence);
 
               return (
                 <div
@@ -377,22 +453,21 @@ export const TestRunDetail: React.FC = () => {
                     {evidence.length > 0 && (
                       <div>
                         <div className="text-[11px] font-semibold text-slate-400 uppercase tracking-wider mb-2">
-                          Recorded diagnostics
+                          Captured Evidence
                         </div>
                         <div className="flex flex-wrap gap-2">
                           {evidence.map((ref) => (
                             <button
                               key={ref}
-                              onClick={() => openScreenshot(api.getArtifactUrl(run.id, ref))}
+                              onClick={() => openScreenshot(run.id, ref)}
                               className="group relative w-48 aspect-video rounded-lg overflow-hidden border border-slate-700 hover:border-indigo-500 bg-slate-950"
                               title={ref}
                             >
-                              <img
-                                src={api.getArtifactUrl(run.id, ref)}
+                              <AuthenticatedArtifactImage
+                                runId={run.id}
+                                filename={ref}
                                 alt={stepLabel(ref)}
-                                loading="lazy"
                                 className="w-full h-full object-cover object-top"
-                                onError={(e) => (e.currentTarget.style.visibility = 'hidden')}
                               />
                               <div className="absolute inset-x-0 bottom-0 px-2 py-1 bg-black/70 text-[10px] text-slate-200 flex items-center justify-between">
                                 <span>{stepLabel(ref)}</span>
@@ -504,8 +579,7 @@ export const TestRunDetail: React.FC = () => {
                           </thead>
                           <tbody className="divide-y divide-slate-800/40">
                             {ex.steps.map((st) => {
-                              const image = st.screenshotPath && (isDiagnosticsImage(st.screenshotPath)
-                                || st.actionType === 'SCREENSHOT') ? st.screenshotPath : null;
+                              const image = st.screenshotPath && isImageEvidence(st.screenshotPath) ? st.screenshotPath : null;
                               const observed = ['Action completed successfully', 'Assertion passed'].includes(st.actualValue || '')
                                 ? null : st.actualValue || st.errorMessage;
                               return (
@@ -531,11 +605,11 @@ export const TestRunDetail: React.FC = () => {
                                 <td className="py-2.5 text-right pr-1">
                                   {image && (
                                     <button
-                                      onClick={() => openScreenshot(api.getArtifactUrl(run.id, image))}
+                                      onClick={() => openScreenshot(run.id, image)}
                                       className="inline-flex items-center gap-1 text-indigo-400 hover:text-indigo-300 hover:underline"
                                     >
                                       <Camera className="w-3 h-3" />
-                                      <span>{isDiagnosticsImage(image) ? 'View diagnostics' : 'Requested screenshot'}</span>
+                                      <span>{isDiagnosticsImage(image) ? 'View diagnostics' : 'View screenshot'}</span>
                                     </button>
                                   )}
                                   <RecordedDiagnostics network={st.networkErrors} consoleLog={st.consoleLogs} />
@@ -569,18 +643,20 @@ export const TestRunDetail: React.FC = () => {
             <div className="px-4 py-3 border-b border-slate-800 flex items-center justify-between">
               <span className="text-sm font-semibold text-white flex items-center gap-2">
                 <Camera className="w-4 h-4 text-indigo-400" />
-                <span>{stepLabel(selectedScreenshot)}</span>
+                <span>{stepLabel(selectedScreenshot.filename)}</span>
               </span>
               <div className="flex items-center gap-1">
-                <a
-                  href={selectedScreenshot}
-                  target="_blank"
-                  rel="noreferrer"
-                  className="p-1.5 rounded-lg text-slate-400 hover:text-white hover:bg-slate-800"
-                  title="Open in new tab"
-                >
-                  <ExternalLink className="w-4 h-4" />
-                </a>
+                {modalImageUrl && (
+                  <a
+                    href={modalImageUrl}
+                    target="_blank"
+                    rel="noreferrer"
+                    className="p-1.5 rounded-lg text-slate-400 hover:text-white hover:bg-slate-800"
+                    title="Open in new tab"
+                  >
+                    <ExternalLink className="w-4 h-4" />
+                  </a>
+                )}
                 <button
                   onClick={() => setSelectedScreenshot(null)}
                   className="p-1.5 rounded-lg text-slate-400 hover:text-white hover:bg-slate-800"
@@ -598,12 +674,15 @@ export const TestRunDetail: React.FC = () => {
                     This image is missing from storage. Re-run the test to capture it again.
                   </p>
                 </div>
+              ) : !modalImageUrl ? (
+                <div className="min-h-[200px] flex items-center justify-center text-slate-400 text-xs">
+                  Loading screenshot...
+                </div>
               ) : (
                 <img
-                  src={selectedScreenshot}
+                  src={modalImageUrl}
                   alt="Test Evidence Screenshot"
                   className="block w-full h-auto"
-                  onError={() => setImageError(true)}
                 />
               )}
             </div>

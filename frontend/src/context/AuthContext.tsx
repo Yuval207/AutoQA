@@ -28,7 +28,10 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
           const me = await api.getMe();
           if (me) setUser(me);
         } catch {
-          // Keep existing session if token is still valid
+          if (!api.getStoredToken()) {
+            setUser(null);
+            setToken(null);
+          }
         }
       }
       setLoading(false);

@@ -25,7 +25,16 @@ public class RepositoryAnalyzer {
     private static final Logger log = LoggerFactory.getLogger(RepositoryAnalyzer.class);
     private final ObjectMapper mapper = new ObjectMapper();
 
-    private static final Set<String> NON_SOURCE_DIRS = Set.of("node_modules", ".git", "dist");
+    private static final Set<String> NON_SOURCE_DIRS = Set.of(
+            "node_modules", ".git", "dist", "build", "target", ".next", ".nuxt",
+            "out", "coverage", "__pycache__", ".venv", "venv", "vendor",
+            ".gradle", ".idea", ".vscode", "__MACOSX"
+    );
+    private static final long MAX_SCAN_FILE_BYTES = 512L * 1024;
+    private static final Pattern ROUTE_PATH_PATTERN = Pattern.compile("path=[\"']([^\"']+)[\"']");
+    private static final Pattern PORT_PATTERN = Pattern.compile("(?:PORT|port)\\s*=\\s*(\\d{2,5})|process\\.env\\.PORT\\s*\\|\\|\\s*(\\d{2,5})|\\.listen\\(\\s*(\\d{2,5})|server\\.port\\s*=\\s*(\\d{2,5})");
+
+    public record AnalysisBundle(String analysisJson, ArchitectureAnalysis architecture) {}
 
     /**
      * Same entries and order as {@link Files#walk(Path, int, FileVisitOption...)}, except it never
@@ -59,6 +68,10 @@ public class RepositoryAnalyzer {
     }
 
     public String analyze(Path rootPath) throws IOException {
+        return analyzeWithArchitecture(rootPath).analysisJson();
+    }
+
+    public AnalysisBundle analyzeWithArchitecture(Path rootPath) throws IOException {
         ObjectNode result = mapper.createObjectNode();
 
         // 1. Deep Architecture & Multi-Service Detection (Frontend, Backend, Monorepo)
@@ -104,7 +117,7 @@ public class RepositoryAnalyzer {
         result.set("entryPoints", entryPoints);
 
         // Detect routes (for React apps)
-        ArrayNode routes = detectRoutes(rootPath);
+        ArrayNode routes = detectRoutes(rootPath, arch);
         result.set("detectedRoutes", routes);
 
         // File structure summary
@@ -134,7 +147,8 @@ public class RepositoryAnalyzer {
         }
         result.set("warnings", warnings);
 
-        return mapper.writerWithDefaultPrettyPrinter().writeValueAsString(result);
+        String json = mapper.writerWithDefaultPrettyPrinter().writeValueAsString(result);
+        return new AnalysisBundle(json, arch);
     }
 
     public String detectProjectType(Path rootPath) {
@@ -165,7 +179,8 @@ public class RepositoryAnalyzer {
             if (Files.exists(root.resolve("vite.config.ts")) || Files.exists(root.resolve("vite.config.js"))) {
                 return "react-vite";
             }
-            if (Files.exists(root.resolve("next.config.js")) || Files.exists(root.resolve("next.config.mjs"))) {
+            if (Files.exists(root.resolve("next.config.js")) || Files.exists(root.resolve("next.config.mjs"))
+                    || Files.exists(root.resolve("next.config.ts")) || Files.exists(root.resolve("next.config.mts"))) {
                 return "next";
             }
 
@@ -233,39 +248,58 @@ public class RepositoryAnalyzer {
         return entries;
     }
 
-    private ArrayNode detectRoutes(Path root) {
+    private ArrayNode detectRoutes(Path root, ArchitectureAnalysis arch) {
         ArrayNode routes = mapper.createArrayNode();
-        // Look for React Router route definitions
-        try {
-            Path srcDir = root.resolve("src");
-            if (Files.exists(srcDir)) {
-                try (Stream<Path> walk = Files.walk(srcDir, 3)) {
-                    walk.filter(p -> p.toString().matches(".*\\.(tsx|jsx|ts|js)$"))
-                            .forEach(file -> {
-                                try {
-                                    String content = Files.readString(file);
-                                    // Simple route detection: look for path="/..." patterns
-                                    var matcher = java.util.regex.Pattern
-                                            .compile("path=[\"']([^\"']+)[\"']")
-                                            .matcher(content);
-                                    while (matcher.find()) {
-                                        String route = matcher.group(1);
-                                        if (!route.startsWith("http") && !routes.toString().contains("\"" + route + "\"")) {
-                                            routes.add(route);
-                                        }
-                                    }
-                                } catch (IOException ignored) {}
-                            });
+        Set<String> seen = new LinkedHashSet<>();
+        List<Path> srcDirs = new ArrayList<>();
+        if (Files.isDirectory(root.resolve("src"))) {
+            srcDirs.add(root.resolve("src"));
+        }
+        if (arch != null && arch.services != null) {
+            for (DetectedService svc : arch.services) {
+                if ("FRONTEND".equalsIgnoreCase(svc.type) && svc.directory != null && !svc.directory.equals(".")) {
+                    Path svcSrc = root.resolve(svc.directory).resolve("src");
+                    if (Files.isDirectory(svcSrc)) {
+                        srcDirs.add(svcSrc);
+                    }
                 }
             }
-        } catch (IOException e) {
-            log.warn("Error detecting routes", e);
+        }
+
+        for (Path srcDir : srcDirs) {
+            try (Stream<Path> walk = walkSkipping(srcDir, 4, NON_SOURCE_DIRS)) {
+                walk.filter(p -> Files.isRegularFile(p) && p.getFileName().toString().matches(".*\\.(tsx|jsx|ts|js)$"))
+                        .forEach(file -> {
+                            String content = readSmallTextFile(file);
+                            if (content == null) return;
+                            Matcher matcher = ROUTE_PATH_PATTERN.matcher(content);
+                            while (matcher.find()) {
+                                String route = matcher.group(1);
+                                if (!route.startsWith("http") && seen.add(route)) {
+                                    routes.add(route);
+                                }
+                            }
+                        });
+            } catch (IOException e) {
+                log.warn("Error detecting routes", e);
+            }
         }
 
         if (routes.isEmpty()) {
             routes.add("/");
         }
         return routes;
+    }
+
+    private String readSmallTextFile(Path file) {
+        try {
+            if (!Files.isRegularFile(file) || Files.size(file) > MAX_SCAN_FILE_BYTES) {
+                return null;
+            }
+            return Files.readString(file);
+        } catch (IOException ignored) {
+            return null;
+        }
     }
 
     private ArrayNode detectEnvironmentVariables(Path root) {
@@ -291,8 +325,9 @@ public class RepositoryAnalyzer {
 
     private ArrayNode buildStructureSummary(Path root) {
         ArrayNode structure = mapper.createArrayNode();
-        try (Stream<Path> walk = Files.walk(root, 2)) {
+        try (Stream<Path> walk = walkSkipping(root, 2, NON_SOURCE_DIRS)) {
             walk.filter(p -> !p.equals(root))
+                    .limit(200)
                     .forEach(path -> {
                         String relative = root.relativize(path).toString();
                         if (Files.isDirectory(path)) {
@@ -580,16 +615,21 @@ public class RepositoryAnalyzer {
         Path pomXml = dir.resolve("pom.xml");
         Path buildGradle = dir.resolve("build.gradle");
         Path requirementsTxt = dir.resolve("requirements.txt");
+        Path pyprojectToml = dir.resolve("pyproject.toml");
+        Path managePy = dir.resolve("manage.py");
 
         boolean hasPackageJson = Files.exists(packageJson);
         boolean hasPom = Files.exists(pomXml);
         boolean hasGradle = Files.exists(buildGradle);
         boolean hasRequirements = Files.exists(requirementsTxt);
+        boolean hasPyproject = Files.exists(pyprojectToml);
+        boolean hasManagePy = Files.exists(managePy);
+        boolean hasPyEntry = Files.exists(dir.resolve("app.py")) || Files.exists(dir.resolve("main.py")) || Files.exists(dir.resolve("app/main.py"));
         boolean hasServerJs = Files.exists(dir.resolve("server.js"));
         boolean hasAppJs = Files.exists(dir.resolve("app.js"));
         boolean hasIndexHtml = Files.exists(dir.resolve("index.html")) || Files.exists(dir.resolve("public/index.html"));
 
-        if (!hasPackageJson && !hasPom && !hasGradle && !hasRequirements && !hasServerJs && !hasAppJs && !hasIndexHtml) {
+        if (!hasPackageJson && !hasPom && !hasGradle && !hasRequirements && !hasPyproject && !hasManagePy && !hasPyEntry && !hasServerJs && !hasAppJs && !hasIndexHtml) {
             return null;
         }
 
@@ -624,7 +664,8 @@ public class RepositoryAnalyzer {
             svc.healthCheckPath = "/";
             svc.installCommand = "npm install";
             svc.startupCommand = svc.scripts.containsKey("dev") ? "npm run dev -- --host 0.0.0.0" : "npm start";
-        } else if (Files.exists(dir.resolve("next.config.js")) || Files.exists(dir.resolve("next.config.mjs")) || pkgContent.contains("\"next\"")) {
+        } else if (Files.exists(dir.resolve("next.config.js")) || Files.exists(dir.resolve("next.config.mjs"))
+                || Files.exists(dir.resolve("next.config.ts")) || Files.exists(dir.resolve("next.config.mts")) || pkgContent.contains("\"next\"")) {
             svc.framework = "Next.js";
             svc.type = "FRONTEND";
             svc.port = detectPortInDir(dir, 3000);
@@ -654,28 +695,61 @@ public class RepositoryAnalyzer {
             svc.installCommand = "./gradlew build -x test";
             svc.startupCommand = "./gradlew bootRun";
             svc.packageManager = "gradle";
-        } else if (hasRequirements || Files.exists(dir.resolve("app.py")) || Files.exists(dir.resolve("main.py"))) {
-            svc.framework = "Python Service";
+        } else if (hasRequirements || hasPyproject || hasManagePy || hasPyEntry) {
             svc.type = "BACKEND";
             svc.port = detectPortInDir(dir, 8000);
             svc.healthCheckPath = "/";
-            svc.installCommand = "pip install -r requirements.txt";
-            svc.startupCommand = Files.exists(dir.resolve("app.py")) ? "python app.py" : "python main.py";
+            svc.installCommand = hasRequirements
+                    ? "python3 -m venv .venv && .venv/bin/python -m pip install -r requirements.txt"
+                    : (hasPyproject ? "python3 -m venv .venv && .venv/bin/python -m pip install ." : "");
             svc.packageManager = "pip";
+            String pyExec = svc.installCommand.isEmpty() ? "python3" : ".venv/bin/python";
+
+            String pyDeps = ((readSmallTextFile(requirementsTxt) != null ? readSmallTextFile(requirementsTxt) : "")
+                    + "\n" + (readSmallTextFile(pyprojectToml) != null ? readSmallTextFile(pyprojectToml) : "")).toLowerCase(Locale.ROOT);
+            String appMainCode = readSmallTextFile(dir.resolve("app/main.py"));
+            String rootMainCode = readSmallTextFile(dir.resolve("main.py"));
+            String rootAppCode = readSmallTextFile(dir.resolve("app.py"));
+
+            if (pyDeps.contains("fastapi") || pyDeps.contains("uvicorn")
+                    || (appMainCode != null && appMainCode.contains("FastAPI"))
+                    || (rootMainCode != null && rootMainCode.contains("FastAPI"))) {
+                svc.framework = "FastAPI (Python)";
+                String moduleTarget = Files.exists(dir.resolve("app/main.py")) ? "app.main:app"
+                        : Files.exists(dir.resolve("src/main.py")) ? "src.main:app"
+                        : Files.exists(dir.resolve("main.py")) ? "main:app" : "app:app";
+                svc.startupCommand = pyExec + " -m uvicorn " + moduleTarget + " --host 0.0.0.0 --port " + svc.port;
+            } else if (pyDeps.contains("flask") || (rootAppCode != null && rootAppCode.contains("Flask"))) {
+                svc.framework = "Flask (Python)";
+                if (rootAppCode != null && rootAppCode.contains(".run(")) {
+                    svc.startupCommand = pyExec + " app.py";
+                } else if (rootMainCode != null && rootMainCode.contains(".run(")) {
+                    svc.startupCommand = pyExec + " main.py";
+                } else {
+                    svc.startupCommand = pyExec + " -m flask --app app run --host 0.0.0.0 --port " + svc.port;
+                }
+            } else if (hasManagePy || pyDeps.contains("django")) {
+                svc.framework = "Django (Python)";
+                svc.startupCommand = pyExec + " manage.py runserver 0.0.0.0:" + svc.port;
+            } else {
+                svc.framework = "Python Service";
+                String entry = Files.exists(dir.resolve("app.py")) ? "app.py"
+                        : Files.exists(dir.resolve("main.py")) ? "main.py"
+                        : Files.exists(dir.resolve("app/main.py")) ? "app/main.py" : "src/main.py";
+                svc.startupCommand = pyExec + " " + entry;
+            }
         } else if (pkgContent.contains("\"express\"") || pkgContent.contains("\"fastify\"") || pkgContent.contains("\"@nestjs/core\"") || hasServerJs) {
             svc.framework = pkgContent.contains("\"@nestjs/core\"") ? "NestJS" : "Express (Node.js)";
             svc.type = "BACKEND";
             svc.port = detectPortInDir(dir, 4000);
             
             boolean hasExplicitHealth = false;
-            try (var stream = walkSkipping(dir, 2, Set.of("node_modules"))) {
+            try (var stream = walkSkipping(dir, 2, NON_SOURCE_DIRS)) {
                 hasExplicitHealth = stream.anyMatch(p -> {
-                    try {
-                        String s = p.toString();
-                        return (s.endsWith(".js") || s.endsWith(".ts")) &&
-                               !s.contains("node_modules") &&
-                               Files.readString(p).contains("/health");
-                    } catch (Exception e) { return false; }
+                    String name = p.getFileName().toString();
+                    if (!name.endsWith(".js") && !name.endsWith(".ts")) return false;
+                    String content = readSmallTextFile(p);
+                    return content != null && content.contains("/health");
                 });
             } catch (Exception ignored) {}
             svc.healthCheckPath = hasExplicitHealth ? "/health" : "/";
@@ -736,29 +810,49 @@ public class RepositoryAnalyzer {
             }
         }
 
-        // 2. Scan code files for port definitions
-        Pattern portPattern = Pattern.compile("(?:PORT|port)\\s*=\\s*(\\d{2,5})|process\\.env\\.PORT\\s*\\|\\|\\s*(\\d{2,5})|\\.listen\\(\\s*(\\d{2,5})|server\\.port\\s*=\\s*(\\d{2,5})");
-        try (Stream<Path> stream = walkSkipping(dir, 2, Set.of("node_modules", ".git"))) {
-            var match = stream.filter(p -> {
-                String s = p.toString();
-                return (s.endsWith(".js") || s.endsWith(".ts") || s.endsWith(".properties") || s.endsWith(".yml")) &&
-                       !s.contains("node_modules") && !s.contains(".git");
-            }).findFirst();
+        // 2. Prioritize likely entrypoint/config files first, then scan remaining eligible files
+        List<String> priorityFiles = List.of(
+                "server.js", "index.js", "app.js", "main.ts", "server.ts", "index.ts",
+                "src/server.js", "src/index.js", "src/app.js", "src/main.ts", "src/index.ts",
+                "vite.config.ts", "vite.config.js",
+                "src/main/resources/application.yml", "src/main/resources/application.properties"
+        );
+        for (String rel : priorityFiles) {
+            String content = readSmallTextFile(dir.resolve(rel));
+            if (content != null) {
+                Integer found = extractPort(content);
+                if (found != null) return found;
+            }
+        }
 
-            if (match.isPresent()) {
-                String content = Files.readString(match.get());
-                Matcher m = portPattern.matcher(content);
-                if (m.find()) {
-                    for (int g = 1; g <= m.groupCount(); g++) {
-                        if (m.group(g) != null) {
-                            int p = Integer.parseInt(m.group(g));
-                            if (p >= 80 && p <= 65535) return p;
-                        }
-                    }
-                }
+        try (Stream<Path> stream = walkSkipping(dir, 2, NON_SOURCE_DIRS)) {
+            List<Path> candidates = stream.filter(p -> {
+                if (!Files.isRegularFile(p)) return false;
+                String name = p.getFileName().toString();
+                return name.endsWith(".js") || name.endsWith(".ts") || name.endsWith(".properties") || name.endsWith(".yml");
+            }).toList();
+
+            for (Path candidate : candidates) {
+                String content = readSmallTextFile(candidate);
+                if (content == null) continue;
+                Integer found = extractPort(content);
+                if (found != null) return found;
             }
         } catch (Exception ignored) {}
 
         return fallbackPort;
+    }
+
+    private Integer extractPort(String content) {
+        Matcher m = PORT_PATTERN.matcher(content);
+        if (m.find()) {
+            for (int g = 1; g <= m.groupCount(); g++) {
+                if (m.group(g) != null) {
+                    int p = Integer.parseInt(m.group(g));
+                    if (p >= 80 && p <= 65535) return p;
+                }
+            }
+        }
+        return null;
     }
 }

@@ -87,9 +87,13 @@ public class FeatureController {
             @AuthenticationPrincipal User user) {
         projectService.verifyOwnership(projectId, user.getId());
         List<Feature> features = featureRepository.findByProjectIdOrderByCreatedAt(projectId);
+        Map<UUID, List<TestScenario>> scenariosByFeature = scenarioRepository
+                .findByProjectIdOrderByCreatedAt(projectId).stream()
+                .filter(s -> s.getFeature() != null)
+                .collect(Collectors.groupingBy(s -> s.getFeature().getId()));
         List<Map<String, Object>> result = features.stream()
                 .map(f -> {
-                    List<TestScenario> scenarios = scenarioRepository.findByFeatureIdOrderByCreatedAt(f.getId());
+                    List<TestScenario> scenarios = scenariosByFeature.getOrDefault(f.getId(), List.of());
                     Map<String, Object> featureMap = new LinkedHashMap<>();
                     featureMap.put("id", f.getId());
                     featureMap.put("name", f.getName());
@@ -200,6 +204,9 @@ public class FeatureController {
         projectService.verifyOwnership(projectId, user.getId());
         TestScenario scenario = scenarioRepository.findById(scenarioId)
                 .orElseThrow(() -> new com.autoqa.common.exception.ResourceNotFoundException("Scenario not found"));
+        if (scenario.getProject() == null || !scenario.getProject().getId().equals(projectId)) {
+            throw new com.autoqa.common.exception.ForbiddenException("Scenario does not belong to this project");
+        }
         String newStatus = body != null ? body.get("status") : null;
         if (newStatus == null) {
             newStatus = "APPROVED";
@@ -217,15 +224,17 @@ public class FeatureController {
             @AuthenticationPrincipal User user) {
         projectService.verifyOwnership(projectId, user.getId());
         var scenarios = scenarioRepository.findByProjectIdOrderByCreatedAt(projectId);
-        int count = 0;
+        List<TestScenario> toApprove = new ArrayList<>();
         for (TestScenario s : scenarios) {
             if ("PENDING".equals(s.getStatus())) {
                 s.setStatus("APPROVED");
-                scenarioRepository.save(s);
-                count++;
+                toApprove.add(s);
             }
         }
-        return ResponseEntity.ok(Map.of("approvedCount", count));
+        if (!toApprove.isEmpty()) {
+            scenarioRepository.saveAll(toApprove);
+        }
+        return ResponseEntity.ok(Map.of("approvedCount", toApprove.size()));
     }
 }
 

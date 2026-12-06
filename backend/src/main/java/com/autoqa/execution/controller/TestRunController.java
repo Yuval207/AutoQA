@@ -49,17 +49,23 @@ public class TestRunController {
     }
 
     @GetMapping("/runs/{runId}")
-    public ResponseEntity<TestRunDetailResponse> getTestRunDetail(@PathVariable UUID runId) {
-        return ResponseEntity.ok(testRunService.getTestRunDetail(runId));
+    public ResponseEntity<TestRunDetailResponse> getTestRunDetail(
+            @PathVariable UUID runId,
+            @AuthenticationPrincipal User user) {
+        return ResponseEntity.ok(testRunService.getTestRunDetail(runId, user.getId()));
     }
 
     @GetMapping("/runs/{runId}/detail")
-    public ResponseEntity<TestRunDetailResponse> getTestRunDetailExplicit(@PathVariable UUID runId) {
-        return ResponseEntity.ok(testRunService.getTestRunDetail(runId));
+    public ResponseEntity<TestRunDetailResponse> getTestRunDetailExplicit(
+            @PathVariable UUID runId,
+            @AuthenticationPrincipal User user) {
+        return ResponseEntity.ok(testRunService.getTestRunDetail(runId, user.getId()));
     }
 
     @GetMapping(value = "/runs/{runId}/events", produces = MediaType.TEXT_EVENT_STREAM_VALUE)
-    public SseEmitter subscribeToRun(@PathVariable UUID runId) {
-        return testRunService.subscribe(runId);
+    public SseEmitter subscribeToRun(
+            @PathVariable UUID runId,
+            @AuthenticationPrincipal User user) {
+        return testRunService.subscribe(runId, user.getId());
     }
 }

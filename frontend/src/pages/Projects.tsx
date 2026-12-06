@@ -2,6 +2,7 @@ import React, { useState, useEffect } from 'react';
 import { Link } from 'react-router-dom';
 import * as api from '../api/client';
 import { Project } from '../api/types';
+import { getProjectFramework, getProjectPort } from '../utils/projectHelpers';
 import { StatusBadge } from '../components/StatusBadge';
 import {
   Layers,
@@ -156,13 +157,13 @@ export const Projects: React.FC = () => {
               <div className="mt-6 pt-4 border-t border-slate-800/80 space-y-2">
                 <div className="flex items-center justify-between text-xs text-slate-400">
                   <span>Framework</span>
-                  <span className="font-mono text-slate-200">
-                    {project.detectedFramework || 'Auto-detect'}
+                  <span className="font-mono text-slate-200 truncate max-w-[160px]" title={getProjectFramework(project)}>
+                    {getProjectFramework(project)}
                   </span>
                 </div>
                 <div className="flex items-center justify-between text-xs text-slate-400">
                   <span>Port</span>
-                  <span className="font-mono text-slate-200">{project.port || 3000}</span>
+                  <span className="font-mono text-slate-200">{getProjectPort(project)}</span>
                 </div>
                 <div className="flex items-center justify-between text-xs text-slate-500 pt-1">
                   <span className="flex items-center gap-1">

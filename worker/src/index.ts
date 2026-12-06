@@ -221,6 +221,9 @@ function pinVitePort(command: string, cwd: string, port: number): string {
 // cmd.exe parentheses don't scope `cd`, so "(cd a && x) && (cd b && y)" breaks on Windows
 function toPlatformCommand(command: string): string {
   if (process.platform !== 'win32') return command;
+  // Windows Python installs expose `python` and `.venv\Scripts\python.exe`
+  command = command.replace(/\.venv\/bin\/python/g, '.venv\\Scripts\\python.exe');
+  command = command.replace(/\bpython3\b/g, 'python');
   // cmd.exe doesn't support POSIX inline env assignments like "PORT=4000 npm start"
   command = command.replace(/(^|&&\s*|\(\s*)([A-Za-z_][A-Za-z0-9_]*)=(\S+)\s+/g, (_m, pre, key, val) => `${pre}set "${key}=${val}" && `);
   return command.replace(
@@ -229,14 +232,57 @@ function toPlatformCommand(command: string): string {
   );
 }
 
+const BLOCKED_HOST_ENV_PREFIXES = [
+  'AUTOQA_', 'SPRING_DATASOURCE_', 'JWT_', 'DATABASE_URL', 'POSTGRES_',
+  'OPENAI_', 'ANTHROPIC_', 'AWS_',
+];
+const BLOCKED_JOB_ENV_KEYS = new Set([
+  'NODE_OPTIONS', 'LD_PRELOAD', 'LD_LIBRARY_PATH', 'DYLD_INSERT_LIBRARIES',
+  'DYLD_LIBRARY_PATH', 'PATH', 'SHELL', 'BASH_ENV', 'ENV', 'PROMPT_COMMAND', 'IFS',
+]);
+
+function buildSafeChildEnv(
+  jobEnvVars: Record<string, string> = {},
+  extra: Record<string, string | undefined> = {}
+): NodeJS.ProcessEnv {
+  const cleanEnv: NodeJS.ProcessEnv = {};
+  for (const [k, v] of Object.entries(process.env)) {
+    if (v === undefined) continue;
+    const upper = k.toUpperCase();
+    if (BLOCKED_HOST_ENV_PREFIXES.some((prefix) => upper.startsWith(prefix))) {
+      continue;
+    }
+    cleanEnv[k] = v;
+  }
+  for (const [k, v] of Object.entries(jobEnvVars)) {
+    if (BLOCKED_JOB_ENV_KEYS.has(k.toUpperCase())) continue;
+    cleanEnv[k] = String(v);
+  }
+  for (const [k, v] of Object.entries(extra)) {
+    if (v !== undefined) cleanEnv[k] = v;
+  }
+  return cleanEnv;
+}
+
+const INSTALL_TIMEOUT_MS = 180_000;
+
 async function runCommand(command: string, cwd: string): Promise<{ success: boolean; output: string }> {
   return new Promise((resolve) => {
     let output = '';
+    let settled = false;
     const child = spawn(toPlatformCommand(command), {
       cwd,
       shell: true,
-      env: { ...process.env, CI: 'true', BROWSER: 'none' },
+      detached: process.platform !== 'win32',
+      env: buildSafeChildEnv({}, { CI: 'true', BROWSER: 'none' }),
     });
+
+    const timer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      output += `\nError: Command timed out after ${INSTALL_TIMEOUT_MS / 1000}s`;
+      killProcess(child).finally(() => resolve({ success: false, output }));
+    }, INSTALL_TIMEOUT_MS);
 
     child.stdout?.on('data', (data) => {
       output += data.toString();
@@ -247,14 +293,74 @@ async function runCommand(command: string, cwd: string): Promise<{ success: bool
     });
 
     child.on('close', (code) => {
-      resolve({ success: code === 0, output });
+      clearTimeout(timer);
+      if (!settled) {
+        settled = true;
+        resolve({ success: code === 0, output });
+      }
     });
 
     child.on('error', (err) => {
-      output += `\nError: ${err.message}`;
-      resolve({ success: false, output });
+      clearTimeout(timer);
+      if (!settled) {
+        settled = true;
+        output += `\nError: ${err.message}`;
+        resolve({ success: false, output });
+      }
     });
   });
+}
+
+function normalizePythonStartupInDir(cmd: string, dir: string): string {
+  const envPrefixMatch = cmd.match(/^((?:[A-Za-z_][A-Za-z0-9_]*=\S+\s+)*)(.*)$/);
+  const envPrefix = envPrefixMatch ? envPrefixMatch[1] : '';
+  let body = envPrefixMatch ? envPrefixMatch[2].trim() : cmd.trim();
+  const portMatch = envPrefix.match(/\bPORT=(\d+)/);
+  const segPort = portMatch ? portMatch[1] : '8000';
+
+  const pyScriptMatch = body.match(/^(?:python3?|\.venv\/bin\/python)\s+(main\.py|app\.py)\b/);
+  if (pyScriptMatch) {
+    const scriptName = pyScriptMatch[1];
+    if (!fs.existsSync(path.join(dir, scriptName))) {
+      const reqPath = path.join(dir, 'requirements.txt');
+      const reqText = fs.existsSync(reqPath) ? fs.readFileSync(reqPath, 'utf8').toLowerCase() : '';
+      if (fs.existsSync(path.join(dir, 'app/main.py')) && (reqText.includes('fastapi') || reqText.includes('uvicorn') || fs.readFileSync(path.join(dir, 'app/main.py'), 'utf8').includes('FastAPI'))) {
+        console.log(`[Worker] '${scriptName}' not found in ${dir}; auto-healing FastAPI startup to 'uvicorn app.main:app'`);
+        body = `python3 -m uvicorn app.main:app --host 0.0.0.0 --port ${segPort}`;
+      } else if (fs.existsSync(path.join(dir, 'src/main.py')) && (reqText.includes('fastapi') || reqText.includes('uvicorn'))) {
+        body = `python3 -m uvicorn src.main:app --host 0.0.0.0 --port ${segPort}`;
+      } else if (fs.existsSync(path.join(dir, 'app/main.py'))) {
+        body = `python3 app/main.py`;
+      }
+    }
+  }
+
+  const venvBinRel = process.platform === 'win32' ? '.venv\\Scripts\\python.exe' : '.venv/bin/python';
+  const hasVenv = fs.existsSync(path.join(dir, venvBinRel));
+  if (hasVenv) {
+    body = body
+      .replace(/^(?:\.venv\/bin\/python|python3?)\b/, venvBinRel)
+      .replace(/^uvicorn\b/, `${venvBinRel} -m uvicorn`)
+      .replace(/^flask\b/, `${venvBinRel} -m flask`);
+  } else if (process.platform !== 'win32') {
+    body = body.replace(/^python\b(?!3)/, 'python3');
+  }
+
+  return `${envPrefix}${body}`;
+}
+
+function normalizePythonStartup(command: string, cwd: string): string {
+  if (/\(\s*cd\s/.test(command)) {
+    return command.replace(
+      /\(\s*cd\s+("[^"]+"|[^\s&()]+)\s*&&\s*([^()]*?)\s*\)/g,
+      (_m, rawDir, rest) => {
+        const cleanDir = rawDir.replace(/"/g, '');
+        const resolvedDir = path.resolve(cwd, cleanDir);
+        return `(cd ${rawDir} && ${normalizePythonStartupInDir(rest, resolvedDir)})`;
+      }
+    );
+  }
+  return normalizePythonStartupInDir(command, cwd);
 }
 
 function startApplication(
@@ -264,7 +370,7 @@ function startApplication(
 ): { processes: ChildProcess[]; getLog: () => string; isAlive: () => boolean } {
   let logBuffer = '';
 
-  let effectiveCommand = startupCommand;
+  let effectiveCommand = normalizePythonStartup(startupCommand, cwd);
   const nodeMatch = startupCommand.match(/^node\s+([^\s]+)/);
   if (nodeMatch) {
     const targetFile = nodeMatch[1];
@@ -354,14 +460,12 @@ function startApplication(
       cwd,
       shell: true,
       detached: process.platform !== 'win32',
-      env: {
-        ...process.env,
-        ...envVars,
+      env: buildSafeChildEnv(envVars, {
         CI: 'true',
         BROWSER: 'none',
         PORT: envVars.PORT || '3000',
         NODE_OPTIONS: nodeOptions,
-      },
+      }),
     });
 
     child.on('exit', (code, signal) => {
@@ -460,7 +564,31 @@ function hasFreshNodeModules(dir: string): boolean {
   return fs.statSync(marker).mtimeMs >= fs.statSync(pkg).mtimeMs;
 }
 
-// Drops npm install segments whose dependencies are already installed, and adds faster npm flags
+function hasFreshPythonVenv(dir: string): boolean {
+  const venvPy = path.join(dir, process.platform === 'win32' ? '.venv\\Scripts\\python.exe' : '.venv/bin/python');
+  const marker = path.join(dir, '.venv', '.autoqa-installed');
+  if (!fs.existsSync(venvPy) || !fs.existsSync(marker)) return false;
+  const req = path.join(dir, 'requirements.txt');
+  const pyproj = path.join(dir, 'pyproject.toml');
+  const depFile = fs.existsSync(req) ? req : (fs.existsSync(pyproj) ? pyproj : null);
+  if (!depFile) return true;
+  return fs.statSync(marker).mtimeMs >= fs.statSync(depFile).mtimeMs;
+}
+
+function buildPythonVenvInstall(pipArgs: string): string {
+  const trimmedArgs = pipArgs.trim();
+  if (process.platform === 'win32') {
+    return `(if not exist .venv\\Scripts\\python.exe python -m venv .venv) && .venv\\Scripts\\python.exe -m pip install --disable-pip-version-check ${trimmedArgs} && type nul > .venv\\.autoqa-installed`;
+  }
+  return `([ -x .venv/bin/python ] || python3 -m venv .venv) && .venv/bin/python -m pip install --disable-pip-version-check ${trimmedArgs} && touch .venv/.autoqa-installed`;
+}
+
+function extractPipInstallArgs(cmd: string): string | null {
+  const m = cmd.match(/(?:^|&&\s*)(?:\.venv\/bin\/python\s+-m\s+pip|python3?\s+-m\s+pip|pip3?)\s+install\b([^&)]*)/);
+  return m ? m[1].trim() : null;
+}
+
+// Drops npm/pip install segments whose dependencies are already installed, uses .venv for Python, and adds faster npm flags
 function optimizeInstallCommand(command: string, cwd: string): string | null {
   const fastNpm = (cmd: string) =>
     cmd.replace(/\bnpm (install|i)\b(?![^&)]*--no-audit)/g, 'npm install --no-audit --no-fund --prefer-offline');
@@ -470,9 +598,20 @@ function optimizeInstallCommand(command: string, cwd: string): string | null {
   if (onlySegments) {
     const kept: string[] = [];
     for (const m of command.matchAll(segmentRe)) {
-      const dir = path.resolve(cwd, m[1].replace(/"/g, ''));
-      if (/\bnpm (install|i|ci)\b/.test(m[2]) && hasFreshNodeModules(dir)) {
-        console.log(`[Worker] Dependencies already installed in '${m[1]}', skipping install`);
+      const rawDir = m[1];
+      const inner = m[2];
+      const dir = path.resolve(cwd, rawDir.replace(/"/g, ''));
+      if (/\bnpm (install|i|ci)\b/.test(inner) && hasFreshNodeModules(dir)) {
+        console.log(`[Worker] Dependencies already installed in '${rawDir}', skipping install`);
+        continue;
+      }
+      const pipArgs = extractPipInstallArgs(inner);
+      if (pipArgs !== null) {
+        if (hasFreshPythonVenv(dir)) {
+          console.log(`[Worker] Python .venv already up-to-date in '${rawDir}', skipping pip install`);
+          continue;
+        }
+        kept.push(`(cd ${rawDir} && ${buildPythonVenvInstall(pipArgs)})`);
         continue;
       }
       kept.push(fastNpm(m[0]));
@@ -483,6 +622,14 @@ function optimizeInstallCommand(command: string, cwd: string): string | null {
   if (/^\s*npm (install|i|ci)\b/.test(command) && hasFreshNodeModules(cwd)) {
     console.log('[Worker] Dependencies already installed, skipping install');
     return null;
+  }
+  const rootPipArgs = extractPipInstallArgs(command);
+  if (rootPipArgs !== null) {
+    if (hasFreshPythonVenv(cwd)) {
+      console.log('[Worker] Python .venv already up-to-date, skipping pip install');
+      return null;
+    }
+    return buildPythonVenvInstall(rootPipArgs);
   }
   return fastNpm(command);
 }
@@ -505,12 +652,31 @@ async function processJob(job: WorkerJob): Promise<void> {
       }
     }
 
-    let workDir = basePath;
+    const baseResolved = path.resolve(basePath);
+    let workDir = baseResolved;
     if (job.workingDirectory && job.workingDirectory !== '.' && job.workingDirectory !== './') {
-      if (path.isAbsolute(job.workingDirectory) && fs.existsSync(job.workingDirectory)) {
-        workDir = job.workingDirectory;
-      } else if (!basePath.endsWith(job.workingDirectory)) {
-        const joined = path.join(basePath, job.workingDirectory);
+      if (path.isAbsolute(job.workingDirectory)) {
+        console.error(`[Worker] Rejected absolute workingDirectory: ${job.workingDirectory}`);
+        await updateRunStatus(
+          job.runId,
+          'FAILED',
+          'Working directory must stay within the project workspace',
+          `Rejected absolute working directory: ${job.workingDirectory}`
+        );
+        return;
+      }
+      if (!baseResolved.endsWith(job.workingDirectory)) {
+        const joined = path.resolve(baseResolved, job.workingDirectory);
+        if (joined !== baseResolved && !joined.startsWith(baseResolved + path.sep)) {
+          console.error(`[Worker] Rejected escaping workingDirectory: ${job.workingDirectory}`);
+          await updateRunStatus(
+            job.runId,
+            'FAILED',
+            'Working directory must stay within the project workspace',
+            `Rejected path traversal working directory: ${job.workingDirectory}`
+          );
+          return;
+        }
         if (fs.existsSync(joined)) {
           workDir = joined;
         }
