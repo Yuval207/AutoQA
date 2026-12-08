@@ -234,8 +234,11 @@ function toPlatformCommand(command: string): string {
 
 const BLOCKED_HOST_ENV_PREFIXES = [
   'AUTOQA_', 'SPRING_DATASOURCE_', 'JWT_', 'DATABASE_URL', 'POSTGRES_',
-  'OPENAI_', 'ANTHROPIC_', 'AWS_',
+  'OPENAI_', 'ANTHROPIC_', 'AWS_', 'TSX_', 'TS_NODE_',
 ];
+const BLOCKED_HOST_ENV_KEYS = new Set([
+  'NODE_OPTIONS',
+]);
 const BLOCKED_JOB_ENV_KEYS = new Set([
   'NODE_OPTIONS', 'LD_PRELOAD', 'LD_LIBRARY_PATH', 'DYLD_INSERT_LIBRARIES',
   'DYLD_LIBRARY_PATH', 'PATH', 'SHELL', 'BASH_ENV', 'ENV', 'PROMPT_COMMAND', 'IFS',
@@ -249,7 +252,7 @@ function buildSafeChildEnv(
   for (const [k, v] of Object.entries(process.env)) {
     if (v === undefined) continue;
     const upper = k.toUpperCase();
-    if (BLOCKED_HOST_ENV_PREFIXES.some((prefix) => upper.startsWith(prefix))) {
+    if (BLOCKED_HOST_ENV_KEYS.has(upper) || BLOCKED_HOST_ENV_PREFIXES.some((prefix) => upper.startsWith(prefix))) {
       continue;
     }
     cleanEnv[k] = v;
@@ -429,10 +432,11 @@ function startApplication(
     path.resolve(__dirname, '../compat.cjs')
   ];
   const compatPath = candidateCompats.find((p) => fs.existsSync(p))?.replace(/\\/g, '/');
-  let nodeOptions = process.env.NODE_OPTIONS || '';
-  if (compatPath && !nodeOptions.includes(compatPath)) {
-    // NODE_OPTIONS treats backslashes as escapes, so forward slashes are required on Windows
-    nodeOptions = `${nodeOptions} -r "${compatPath}"`.trim();
+  let nodeOptions = '';
+  if (compatPath) {
+    // NODE_OPTIONS treats backslashes as escapes, so forward slashes are required on Windows.
+    // Use --require (not -r) because Next.js rewrites -r to --r= which Node 25 rejects in NODE_OPTIONS.
+    nodeOptions = `--require "${compatPath}"`;
     console.log(`[Worker] Preloading compatibility polyfill: ${compatPath}`);
   }
 
@@ -634,6 +638,45 @@ function optimizeInstallCommand(command: string, cwd: string): string | null {
   return fastNpm(command);
 }
 
+// Loads the app once and waits until it renders text, so the first real scenario doesn't time out on a cold compile.
+async function warmUpApp(browser: Browser, appUrl: string): Promise<void> {
+  const context = await browser.newContext({ viewport: { width: 1280, height: 720 } });
+  try {
+    const page = await context.newPage();
+    console.log(`[Worker] Warming up ${appUrl} (first compile can be slow)...`);
+    await page.goto(appUrl, { waitUntil: 'load', timeout: 120_000 });
+    await page.waitForFunction(() => (document.body?.innerText || '').trim().length > 0, null, { timeout: 90_000 });
+    console.log('[Worker] App rendered content; starting scenarios.');
+  } catch (error: any) {
+    console.warn(`[Worker] Warm-up did not finish cleanly: ${error?.message || error}`);
+  } finally {
+    await context.close().catch(() => {});
+  }
+}
+
+// Expo / React Native projects started with plain `npm start` / `expo start` only serve a QR code; tests need the web build.
+function healExpoStartup(cmd: string | null, workDir: string, port: number): string | null {
+  if (!cmd) return cmd;
+  const healSegment = (dir: string, inner: string): string => {
+    const trimmed = inner.trim();
+    if (/--web\b/.test(trimmed) || !/^(?:npm start|npm run start|npx expo start|expo start)$/.test(trimmed)) return inner;
+    try {
+      const pkg = fs.readFileSync(path.resolve(dir, 'package.json'), 'utf8');
+      if (!/"expo"\s*:/.test(pkg)) return inner;
+    } catch {
+      return inner;
+    }
+    const healed = `CI=1 BROWSER=none npx expo start --web --port ${port}`;
+    console.log(`[Worker] Expo project detected; starting the web build instead: ${healed}`);
+    return healed;
+  };
+  if (/\(\s*cd\s/.test(cmd)) {
+    return cmd.replace(/\(\s*cd\s+("[^"]+"|[^\s&()]+)\s*&&\s*([^()]*?)\s*\)/g,
+      (m, dir, rest) => `(cd ${dir} && ${healSegment(path.resolve(workDir, dir.replace(/"/g, '')), rest)})`);
+  }
+  return healSegment(workDir, cmd);
+}
+
 async function processJob(job: WorkerJob): Promise<void> {
   console.log(`[Worker] Starting job for run ${job.runId}`);
   let appProcesses: ChildProcess[] = [];
@@ -714,8 +757,26 @@ async function processJob(job: WorkerJob): Promise<void> {
       return;
     }
 
+    // Auto-heal stale project configs that mistakenly targeted a demo/vulnerable folder instead of the real backend
+    const redirectDemoBackend = (cmd: string | null | undefined): string | null => {
+      if (!cmd) return cmd ?? null;
+      const realBackend = ['backend', 'server', 'api'].find((d) => {
+        const p = path.resolve(workDir, d);
+        return fs.existsSync(path.resolve(p, 'pom.xml'))
+          || fs.existsSync(path.resolve(p, 'package.json'))
+          || fs.existsSync(path.resolve(p, 'requirements.txt'));
+      });
+      if (!realBackend) return cmd;
+      const healed = cmd.replace(/\bcd\s+(?:demo[-_][^\s&)]+|sample[-_][^\s&)]+|[^\s&)]*vulnerable[^\s&)]*)/gi, `cd ${realBackend}`);
+      if (healed !== cmd) {
+        console.log(`[Worker] Redirected demo/vulnerable directory to '${realBackend}' in command: ${healed}`);
+      }
+      return healed;
+    };
+
     // 1. Install dependencies if installCommand is provided, or auto-install if package.json exists without node_modules
-    let installCmd = job.installCommand;
+    let installCmd = redirectDemoBackend(job.installCommand);
+    const healedStartupCommand = healExpoStartup(redirectDemoBackend(job.startupCommand) || job.startupCommand, workDir, job.port);
     if (!installCmd) {
       if (fs.existsSync(path.resolve(workDir, 'package.json')) && !fs.existsSync(path.resolve(workDir, 'node_modules'))) {
         console.log(`[Worker] node_modules missing for root package.json, auto-running 'npm install'...`);
@@ -771,9 +832,9 @@ async function processJob(job: WorkerJob): Promise<void> {
       appPort = freePort;
     }
     let appUrl = `http://localhost:${appPort}`;
-    let effectiveStartupCommand = job.startupCommand;
-    if (job.startupCommand) {
-      const startupCommand = pinVitePort(remapCommandPort(job.startupCommand, job.port, appPort), workDir, appPort);
+    let effectiveStartupCommand = healedStartupCommand;
+    if (healedStartupCommand) {
+      const startupCommand = pinVitePort(remapCommandPort(healedStartupCommand, job.port, appPort), workDir, appPort);
       effectiveStartupCommand = startupCommand;
       console.log(`[Worker] Starting application with command: ${startupCommand}`);
       await updateRunStatus(job.runId, 'STARTING_ENVIRONMENT', undefined, 'Starting application server...');
@@ -827,7 +888,12 @@ async function processJob(job: WorkerJob): Promise<void> {
       args: ['--no-sandbox', '--disable-setuid-sandbox', '--disable-dev-shm-usage'],
     });
 
-    // 5. Execute test cases
+    // 5. Warm up the UI once (dev servers like Next.js / Expo compile the first page lazily)
+    if (job.testCases.some(t => /"type"\s*:\s*"NAVIGATE"/.test(t.actions || ''))) {
+      await warmUpApp(browser, appUrl);
+    }
+
+    // 6. Execute test cases
     for (const testCase of job.testCases) {
       if (isShuttingDown) break;
 

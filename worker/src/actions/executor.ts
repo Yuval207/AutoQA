@@ -59,6 +59,8 @@ export class ActionExecutor {
   private requests = new WeakSet<Request>();
   private network: string[] = [];
   private api: { request: string; status: number; contentType: string; body: string } | null = null;
+  // JavaScript dialogs opened during the whole scenario (used to detect script injection).
+  private dialogs: string[] = [];
   private readonly screenshotDir: string;
 
   constructor(private readonly page: Page, private readonly baseUrl: string, artifactsDir: string, runId: string,
@@ -70,6 +72,10 @@ export class ActionExecutor {
       }
     });
     page.on('pageerror', error => addEntry(this.consoleLogs, `[page-error] ${diagnosticText(error.message)}`));
+    page.on('dialog', dialog => {
+      addEntry(this.dialogs, `${dialog.type()}: ${diagnosticText(dialog.message())}`);
+      dialog.dismiss().catch(() => {});
+    });
     page.on('request', req => {
       if (/^https?:/i.test(req.url()) && !req.url().includes('/favicon.ico')) this.requests.add(req);
     });
@@ -121,7 +127,9 @@ export class ActionExecutor {
           if (!target) return record('ERROR', 'The test plan does not name a target for this action.');
           const locator = action.type === 'SUBMIT' && /form/i.test(target)
             ? this.page.locator('button[type="submit"], input[type="submit"]').first()
-            : this.resolveLocator(target, !['CLICK', 'SUBMIT'].includes(action.type));
+            : ['CLICK', 'SUBMIT'].includes(action.type)
+              ? await this.resolveClickable(target)
+              : this.resolveLocator(target, true);
           const options = { timeout: 10000 };
           switch (action.type) {
             case 'CLICK': case 'SUBMIT':
@@ -147,6 +155,13 @@ export class ActionExecutor {
           expected = action.type === 'ASSERT_TEXT' ? `See text "${match}"` : `See element "${match}"`;
           const found = await this.visible(action.type === 'ASSERT_TEXT' ? this.page.getByText(match) : this.resolveLocator(match));
           return record(found ? 'PASSED' : 'FAILED', `"${match}" was ${found ? 'visible' : 'not visible'} on ${here()}.`);
+        }
+        case 'SET_VIEWPORT': {
+          const size = (action.value || target).match(/(\d{3,4})\s*[x×]\s*(\d{3,4})/i);
+          expected = `Resize the browser viewport to ${action.value || target}`;
+          if (!size) return record('ERROR', 'The viewport size must look like 375x667.');
+          await this.page.setViewportSize({ width: Number(size[1]), height: Number(size[2]) });
+          return record('PASSED', `Viewport is now ${size[1]}x${size[2]}.`);
         }
         case 'SCREENSHOT': {
           if (this.api) {
@@ -248,6 +263,8 @@ export class ActionExecutor {
       return { passed, expected: `Response contains "${description}"`, observed: `${api.request} returned ${httpStatus(api.status)}; the expected text was ${passed ? 'found' : 'not found'} in the response.` };
     }
     const url = new URL(this.page.url());
+    const generic = await this.checkPageHealth(description, url);
+    if (generic) return generic;
     const pathCheck = description.match(/^page path:\s*(\/\S*)$/i)
       || description.match(/(?:reaches|redirected to|navigates? to|remains on|stays on)\s+(\/\S*)$/i);
     if (pathCheck) {
@@ -271,9 +288,78 @@ export class ActionExecutor {
     return { passed, expected: `See "${text}" on the page`, observed: `"${text}" was ${passed ? 'visible' : 'not visible'} on ${displayUrl(url.href)}.` };
   }
 
+  // Generic page-quality checks that work for any web, SPA or React Native Web project.
+  private async checkPageHealth(description: string, url: URL): Promise<Check | null> {
+    const where = displayUrl(url.href);
+    if (/^page renders content$/i.test(description)) {
+      let length = 0;
+      try {
+        await this.page.waitForFunction(() => (document.body?.innerText || '').trim().length > 0, null, { timeout: 8000 });
+      } catch (error) {
+        if (!(error instanceof errors.TimeoutError)) throw error;
+      }
+      length = await this.page.evaluate(() => (document.body?.innerText || '').trim().length);
+      return { passed: length > 0, expected: 'The page renders visible content', observed: length > 0 ? `${where} rendered ${length} characters of visible text.` : `${where} rendered a blank page (no visible text).` };
+    }
+    if (/^no uncaught page errors$/i.test(description)) {
+      const crashes = this.consoleLogs.filter(line => line.startsWith('[page-error]'));
+      return { passed: crashes.length === 0, expected: 'No uncaught JavaScript errors on the page', observed: crashes.length === 0 ? `No uncaught JavaScript errors on ${where}.` : `Uncaught errors on ${where}: ${crashes.slice(0, 3).join(' | ')}` };
+    }
+    if (/^page has title$/i.test(description)) {
+      const title = (await this.page.title()).trim();
+      return { passed: title.length > 0, expected: 'The page sets a document title', observed: title ? `Title on ${url.pathname}: "${title}".` : `${where} has an empty <title>.` };
+    }
+    if (/^no horizontal scroll$/i.test(description)) {
+      const dims = await this.page.evaluate(() => ({ scroll: document.documentElement.scrollWidth, view: window.innerWidth }));
+      const passed = dims.scroll <= dims.view + 2;
+      return { passed, expected: 'The layout fits the viewport width (no horizontal scrolling)', observed: `Content width ${dims.scroll}px vs viewport ${dims.view}px on ${where}.` };
+    }
+    if (/^images have alt text$/i.test(description)) {
+      const missing = await this.page.evaluate(() => Array.from(document.images)
+        .filter(img => img.offsetParent !== null && !img.hasAttribute('alt')).map(img => img.currentSrc || img.src).slice(0, 5));
+      return { passed: missing.length === 0, expected: 'Every visible image has an alt attribute', observed: missing.length === 0 ? `All visible images on ${where} have alt text.` : `${missing.length} visible image(s) without alt text on ${where}.` };
+    }
+    if (/^no script injection dialog$/i.test(description)) {
+      const injected = this.dialogs.filter(d => /autoqa-xss/i.test(d));
+      return { passed: injected.length === 0, expected: 'Injected markup is not executed as script', observed: injected.length === 0 ? `No injected script ran on ${where}.` : `Injected script executed on ${where}: ${injected[0]}` };
+    }
+    const hidden = description.match(/^hidden text:\s*(.+)$/i);
+    if (hidden) {
+      const text = hidden[1].trim();
+      let gone = true;
+      try {
+        await this.page.getByText(text, { exact: true }).first().waitFor({ state: 'hidden', timeout: 8000 });
+      } catch (error) {
+        if (!(error instanceof errors.TimeoutError)) throw error;
+        gone = false;
+      }
+      return { passed: gone, expected: `"${text}" is no longer shown`, observed: `"${text}" was ${gone ? 'no longer visible' : 'still visible'} on ${where}.` };
+    }
+    return null;
+  }
+
+  // Finds the element a user would actually click: real buttons/links first, then exact visible text, then fuzzy matching.
+  private async resolveClickable(target: string): Promise<Locator> {
+    if (/^[#.\[]/.test(target) || /\b(button|btn|link|tab)\b/i.test(target)) return this.resolveLocator(target);
+    const escaped = target.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const exact = new RegExp(`^\\s*${escaped}\\s*$`, 'i');
+    const candidates = [
+      this.page.getByRole('button', { name: target, exact: true }),
+      this.page.getByRole('link', { name: target, exact: true }),
+      this.page.getByRole('tab', { name: target, exact: true }),
+      this.page.locator('button, a, [role="button"], [role="link"], [role="tab"], [tabindex]:not([tabindex="-1"]), [onclick]').filter({ hasText: exact }),
+      this.page.getByText(target, { exact: true }),
+    ];
+    for (const candidate of candidates) {
+      const visibleMatch = candidate.and(this.page.locator(':visible'));
+      if (await visibleMatch.count().catch(() => 0) > 0) return visibleMatch.last();
+    }
+    return this.resolveLocator(target);
+  }
+
   private async visible(locator: Locator): Promise<boolean> {
     try {
-      await locator.and(this.page.locator(':visible')).first().waitFor({ state: 'visible', timeout: 3000 });
+      await locator.and(this.page.locator(':visible')).first().waitFor({ state: 'visible', timeout: 5000 });
       return true;
     } catch (error) {
       if (error instanceof errors.TimeoutError) return false;
@@ -328,10 +414,15 @@ export class ActionExecutor {
   private resolveLocator(target: string, fieldOnly = false): Locator {
     if (/^[#.\[]/.test(target)) return this.page.locator(target).first();
     const re = (s: string) => new RegExp(s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'i');
-    const role = target.match(/\b(button|btn|link)\b/i);
+    const role = target.match(/\b(button|btn|link|tab)\b/i);
     if (role) {
       const name = target.replace(role[0], '').trim();
-      return this.page.getByRole(role[0].toLowerCase() === 'link' ? 'link' : 'button', name ? { name: re(name) } : {}).first();
+      const kind = role[0].toLowerCase();
+      const opts = name ? { name: re(name) } : {};
+      if (kind === 'tab') {
+        return this.page.getByRole('tab', opts).or(this.page.getByRole('button', opts)).or(this.page.getByRole('link', opts)).first();
+      }
+      return this.page.getByRole(kind === 'link' ? 'link' : 'button', opts).first();
     }
     const field = target.match(/(?:the\s+)?(\w+)\s+(?:field|input|text\s*box)/i)?.[1] || target;
     const attr = JSON.stringify(field);

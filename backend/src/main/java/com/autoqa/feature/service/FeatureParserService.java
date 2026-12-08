@@ -240,6 +240,15 @@ public class FeatureParserService {
             node.put("target", apiMatcher.group(2));
         } else if (lower.matches("(?:take (?:a )?)?screenshot")) {
             node.put("type", "SCREENSHOT");
+        } else if (lower.matches("(?:resize|set) (?:the )?viewport (?:to )?\\d{3,4}\\s*x\\s*\\d{3,4}")) {
+            node.put("type", "SET_VIEWPORT");
+            node.put("value", actionText.replaceFirst("(?i)^.*?(\\d{3,4}\\s*x\\s*\\d{3,4})$", "$1").replaceAll("\\s", ""));
+        } else if (lower.startsWith("verify url contains ") || lower.startsWith("assert url contains ")) {
+            node.put("type", "ASSERT_URL");
+            node.put("target", unquote(actionText.replaceFirst("(?i)^(?:verify|assert) url contains\\s+", "")));
+        } else if (lower.startsWith("verify text ") || lower.startsWith("assert text ") || lower.startsWith("verify visible text ")) {
+            node.put("type", "ASSERT_TEXT");
+            node.put("target", unquote(actionText.replaceFirst("(?i)^(?:verify|assert)(?: visible)? text\\s+", "")));
         } else if (lower.startsWith("open ") || lower.startsWith("navigate to ") || lower.startsWith("go to ")) {
             node.put("type", "NAVIGATE");
             String target = actionText.replaceFirst("(?i)(open|navigate to|go to)\\s+", "").trim();
@@ -247,13 +256,17 @@ public class FeatureParserService {
         } else if (lower.startsWith("click ") || lower.startsWith("press ")) {
             node.put("type", "CLICK");
             String target = actionText.replaceFirst("(?i)(click|press)\\s+(on\\s+)?", "").trim();
-            node.put("target", target);
+            node.put("target", unquote(target));
         } else if (lower.startsWith("enter ") || lower.startsWith("type ") || lower.startsWith("fill ") || lower.startsWith("input ")) {
             node.put("type", "FILL");
-            // Pattern: "Enter <value> in <field>" or "Enter valid credentials"
+            // Pattern: 'Fill "<value>" into "<field>"', "Enter <value> in <field>" or "Enter valid credentials"
+            Matcher quoted = Pattern.compile("(?i)^(?:enter|type|fill|input)\\s+\"([^\"]*)\"\\s+(?:in|into|on)\\s+\"?(.+?)\"?$").matcher(actionText.trim());
             Pattern p = Pattern.compile("(?i)(?:enter|type|fill|input)\\s+(.+?)\\s+(?:in|into|on)\\s+(.+)");
             Matcher m = p.matcher(actionText);
-            if (m.matches()) {
+            if (quoted.matches()) {
+                node.put("value", quoted.group(1));
+                node.put("target", quoted.group(2).trim());
+            } else if (m.matches()) {
                 node.put("value", m.group(1).trim());
                 node.put("target", m.group(2).trim());
             } else {
@@ -277,20 +290,30 @@ public class FeatureParserService {
         return node;
     }
 
+    private static String unquote(String text) {
+        String t = text.trim();
+        if (t.length() >= 2 && ((t.startsWith("\"") && t.endsWith("\"")) || (t.startsWith("'") && t.endsWith("'")))) {
+            return t.substring(1, t.length() - 1);
+        }
+        return t;
+    }
+
     private String inferScenarioType(ParsedScenario scenario) {
         String nameLower = scenario.name.toLowerCase();
-        if (nameLower.contains("invalid") || nameLower.contains("wrong") || nameLower.contains("fail") || nameLower.contains("error")) {
-            return "NEGATIVE";
-        }
         if (nameLower.contains("boundary") || nameLower.contains("limit") || nameLower.contains("max") || nameLower.contains("min")) {
             return "BOUNDARY";
+        }
+        if (nameLower.contains("invalid") || nameLower.contains("wrong") || nameLower.contains("fail") || nameLower.contains("error")
+                || nameLower.contains("reject") || nameLower.contains("injection") || nameLower.contains("unauthenticated")) {
+            return "NEGATIVE";
         }
         return "POSITIVE";
     }
 
     private String inferPriority(ParsedScenario scenario) {
         String nameLower = scenario.name.toLowerCase();
-        if (nameLower.contains("login") || nameLower.contains("auth") || nameLower.contains("critical")) {
+        if (nameLower.contains("login") || nameLower.contains("auth") || nameLower.contains("critical")
+                || nameLower.contains("injection") || nameLower.contains("loads")) {
             return "HIGH";
         }
         return "MEDIUM";

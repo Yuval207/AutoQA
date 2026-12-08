@@ -275,7 +275,10 @@ public class ProjectService {
             String curStartup = existingEnv != null && existingEnv.getStartupCommand() != null ? existingEnv.getStartupCommand() : "";
             boolean hasLegacyBrokenPython = (curInstall.contains("pip install") && !curInstall.contains("-m pip"))
                     || (curStartup.contains("python main.py") && !Files.exists(rootPath.resolve("main.py")) && !Files.exists(rootPath.resolve("backend/main.py")));
-            if (existingEnv == null || hasLegacyBrokenPython) {
+            boolean hasLegacyExpo = "npm start".equals(curStartup.trim())
+                    && Files.exists(rootPath.resolve("package.json"))
+                    && Files.readString(rootPath.resolve("package.json")).contains("\"expo\"");
+            if (existingEnv == null || hasLegacyBrokenPython || hasLegacyExpo) {
                 autoConfigureEnvironment(project, bundle.architecture());
             }
         } catch (IOException e) {

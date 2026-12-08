@@ -158,6 +158,7 @@ public class RepositoryAnalyzer {
                 case "vite", "react-vite" -> "REACT_VITE";
                 case "create-react-app" -> "REACT_CRA";
                 case "next" -> "NEXTJS";
+                case "expo" -> "EXPO_WEB";
                 default -> "NODEJS";
             };
         }
@@ -190,6 +191,7 @@ public class RepositoryAnalyzer {
                 if (content.contains("\"react-scripts\"")) return "create-react-app";
                 if (content.contains("\"vite\"")) return "vite";
                 if (content.contains("\"next\"")) return "next";
+                if (content.contains("\"expo\"")) return "expo";
             }
         } catch (IOException e) {
             log.warn("Error detecting framework", e);
@@ -359,7 +361,16 @@ public class RepositoryAnalyzer {
         }
 
         try {
-            return new SourceScenarioDetector().generate(rootPath, formatTitle(projectName));
+            String title = formatTitle(projectName);
+            String grounded = new SourceScenarioDetector().generate(rootPath, title);
+            String e2e = "";
+            try {
+                e2e = new E2EScenarioGenerator().generate(rootPath, title);
+            } catch (RuntimeException e) {
+                log.warn("End-to-end scenario generation failed; keeping source-backed checks only", e);
+            }
+            if (grounded.isBlank()) return e2e;
+            return e2e.isBlank() ? grounded : grounded + "\n" + e2e;
         } catch (IOException e) {
             throw new java.io.UncheckedIOException("Could not read the project while detecting scenarios", e);
         }
@@ -462,8 +473,14 @@ public class RepositoryAnalyzer {
         analysis.services = services;
 
         // 3. Classify Architecture & Generate Execution Profiles
-        DetectedService frontend = services.stream().filter(s -> "FRONTEND".equalsIgnoreCase(s.type)).findFirst().orElse(null);
-        DetectedService backend = services.stream().filter(s -> "BACKEND".equalsIgnoreCase(s.type)).findFirst().orElse(null);
+        DetectedService frontend = services.stream()
+                .filter(s -> "FRONTEND".equalsIgnoreCase(s.type))
+                .min(Comparator.comparingInt(s -> servicePriority(s.directory, true)))
+                .orElse(null);
+        DetectedService backend = services.stream()
+                .filter(s -> "BACKEND".equalsIgnoreCase(s.type))
+                .min(Comparator.comparingInt(s -> servicePriority(s.directory, false)))
+                .orElse(null);
 
         if (frontend != null && backend != null) {
             analysis.architecture = "FULLSTACK_SPLIT";
@@ -679,6 +696,13 @@ public class RepositoryAnalyzer {
             svc.healthCheckPath = "/";
             svc.installCommand = "npm install";
             svc.startupCommand = "npm start";
+        } else if (pkgContent.contains("\"expo\"")) {
+            svc.framework = "Expo (React Native Web)";
+            svc.type = "FRONTEND";
+            svc.port = detectPortInDir(dir, 19006);
+            svc.healthCheckPath = "/";
+            svc.installCommand = "npm install";
+            svc.startupCommand = "CI=1 BROWSER=none npx expo start --web --port " + svc.port;
         } else if (hasPom) {
             svc.framework = "Spring Boot (Maven)";
             svc.type = "BACKEND";
@@ -854,5 +878,25 @@ public class RepositoryAnalyzer {
             }
         }
         return null;
+    }
+
+    private int servicePriority(String directory, boolean isFrontend) {
+        if (directory == null) return 50;
+        String lower = directory.toLowerCase(Locale.ROOT);
+        String base = lower.contains("/") ? lower.substring(lower.lastIndexOf('/') + 1) : lower;
+        if (base.startsWith("demo-") || base.startsWith("demo_") || base.equals("demo")
+                || base.startsWith("sample-") || base.startsWith("sample_") || base.equals("sample")
+                || base.startsWith("example-") || base.startsWith("example_") || base.equals("example")
+                || base.contains("vulnerable")) {
+            return 100;
+        }
+        if (isFrontend) {
+            if (base.equals("frontend") || base.equals("web") || base.equals("client") || base.equals("ui")) return 1;
+            if (base.equals("app")) return 2;
+        } else {
+            if (base.equals("backend") || base.equals("server") || base.equals("api")) return 1;
+            if (base.equals("service")) return 2;
+        }
+        return 10;
     }
 }

@@ -23,7 +23,7 @@ export interface TestCase {
   preconditions: string | null;
 }
 
-export const ACTION_TYPES = ['NAVIGATE', 'CLICK', 'FILL', 'SELECT', 'CHECK', 'UNCHECK', 'SUBMIT', 'ASSERT_TEXT', 'ASSERT_VISIBLE', 'ASSERT_URL', 'SCREENSHOT', 'API_REQUEST', 'CUSTOM'] as const;
+export const ACTION_TYPES = ['NAVIGATE', 'CLICK', 'FILL', 'SELECT', 'CHECK', 'UNCHECK', 'SUBMIT', 'ASSERT_TEXT', 'ASSERT_VISIBLE', 'ASSERT_URL', 'SCREENSHOT', 'API_REQUEST', 'SET_VIEWPORT', 'CUSTOM'] as const;
 
 export interface TestAction {
   type: typeof ACTION_TYPES[number];
